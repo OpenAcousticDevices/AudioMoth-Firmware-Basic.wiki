@@ -696,7 +696,7 @@ At this point all the data has been written to the microSD card but the file has
 
         setHeaderComment(currentTime, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, configSettings->gain);
 
-Agin, if appropriate the red LED is switched on to indicate that a recording is taking place.
+Again, if appropriate the red LED is switched on to indicate that a recording is taking place.
 
         /* Write the header */
 
