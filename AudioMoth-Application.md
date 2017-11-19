@@ -379,7 +379,7 @@ The recording is then started if the current time is greater or equal to the sch
 
             makeRecording(currentTime, *durationOfNextRecording, enableLED);
 
-The `makeRecording` function will block until the recording is complete. Normally this will mean that the recording has completed normally, but may be because the recording was cancelled by changing the switch position. In either case, the time of the next recording is determined, depending on the current time and the switch position, either CUSTOM or DEFAULT.
+The `makeRecording` function will block until the recording is complete. Normally this will mean that the recording has completed normally, but may be because the recording was cancelled by changing the switch position or because of an error writing to the microSD card. In either case, the time of the next recording is determined, depending on the current time and the switch position, either CUSTOM or DEFAULT.
 
             if (switchPosition == AM_SWITCH_DEFAULT) {
 
@@ -465,220 +465,262 @@ The direct memory access interrupt copies the microphone samples out of the DMA 
 
     }
 
-inline void AudioMoth_usbApplicationPacketRequested(uint32_t messageType, uint8_t *transmitBuffer, uint32_t size) {
+The application must also handle the request and receipt of application specific USB packets. While the AudioMoth library supports requesting the time, unique ID and battery state as separate messages, here we also support a custom packet that provides all the data in one go.
 
-    /* Copy the current time to the USB packet */
+    inline void AudioMoth_usbApplicationPacketRequested(uint32_t messageType, uint8_t *transmitBuffer, uint32_t size) {
 
-    uint32_t currentTime = AudioMoth_getTime();
+        /* Copy the current time to the USB packet */
 
-    memcpy(transmitBuffer + 1, &currentTime, 4);
+        uint32_t currentTime = AudioMoth_getTime();
 
-    /* Copy the unique ID to the USB packet */
+        memcpy(transmitBuffer + 1, &currentTime, 4);
 
-    memcpy(transmitBuffer + 5, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, AM_UNIQUE_ID_SIZE_IN_BYTES);
+        /* Copy the unique ID to the USB packet */
 
-    /* Copy the battery state to the USB packet */
+        memcpy(transmitBuffer + 5, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, AM_UNIQUE_ID_SIZE_IN_BYTES);
 
-    AM_batteryState_t batteryState = AudioMoth_getBatteryState();
+        /* Copy the battery state to the USB packet */
 
-    memcpy(transmitBuffer + 5 + AM_UNIQUE_ID_SIZE_IN_BYTES, &batteryState, 1);
+        AM_batteryState_t batteryState = AudioMoth_getBatteryState();
 
-}
-
-inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t* receiveBuffer, uint8_t *transmitBuffer, uint32_t size) {
-
-    /* Copy the USB packet contents to the back-up register data structure location */
-
-    memcpy(configSettings, receiveBuffer + 1, sizeof(configSettings_t));
-
-    /* Copy the back-up register data structure to the USB packet */
-
-    memcpy(transmitBuffer + 1, configSettings, sizeof(configSettings_t));
-
-    /* Set the time */
-
-    AudioMoth_setTime(configSettings->time);
-
-}
-
-/* Remove DC offset from the microphone samples */
-
-static void filter(int16_t *source, int16_t *dest, uint8_t sampleRateDivider, uint32_t size) {
-
-    int32_t filteredOutput;
-    int32_t scaledPreviousFilterOutput;
-
-    int index = 0;
-
-    for (int i = 0; i < size; i += sampleRateDivider) {
-
-        int32_t sample = 0;
-
-        for (int j = 0; j < sampleRateDivider; j += 1) {
-
-            sample += source[i + j];
-
-        }
-
-        if (bitsToShift > 0) sample = sample << bitsToShift;
-
-        if (bitsToShift < 0) sample = sample >> -bitsToShift;
-
-        scaledPreviousFilterOutput = (int32_t)(DC_BLOCKING_FACTOR * previousFilterOutput);
-
-        filteredOutput = sample - previousSample + scaledPreviousFilterOutput;
-
-        dest[index++] = (int16_t)filteredOutput;
-
-        previousFilterOutput = filteredOutput;
-
-        previousSample = (int32_t)sample;
+        memcpy(transmitBuffer + 5 + AM_UNIQUE_ID_SIZE_IN_BYTES, &batteryState, 1);
 
     }
 
-}
+The application packet sent to the device contains the configuration data structure. This is simply copied to the persistent areas of internal SRAM. This data structure includes the time, and the library function `AudioMoth_setTime` is used to set the device time.
 
-/* Save recording to SD card */
+    inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t* receiveBuffer, uint8_t *transmitBuffer, uint32_t size) {
 
-static void makeRecording(uint32_t currentTime, uint32_t recordDuration, bool enableLED) {
+        /* Copy the USB packet contents to the back-up register data structure location */
 
-    /* Initialise buffers */
+        memcpy(configSettings, receiveBuffer + 1, sizeof(configSettings_t));
 
-    writeBuffer = 0;
+        /* Copy the back-up register data structure to the USB packet */
 
-    writeBufferIndex = 0;
+        memcpy(transmitBuffer + 1, configSettings, sizeof(configSettings_t));
 
-    recordingCancelled = false;
+        /* Set the time */
 
-    buffers[0] = (int16_t*)AM_EXTERNAL_SRAM_START_ADDRESS;
+        AudioMoth_setTime(configSettings->time);
 
-    for (int i = 1; i < NUMBER_OF_BUFFERS; i += 1) {
-        buffers[i] = buffers[i - 1] + NUMBER_OF_SAMPLES_IN_BUFFER;
     }
 
-    /* Calculate the bits to shift */
+The raw samples from the microphone often have a small DC offset which is removed with a DC blocking filter. The filter calculates the sum of the `sampleRateDivider` raw samples, and then applies a bit shift to generate 16 bit samples. The value of `bitsToShift` is determined in the `makeRecording` function using the values defined in the configuration data structure (specifically the `sampleRateDivider` and `oversampleRate`.
 
-    bitsToShift = 0;
+    /* Remove DC offset from the microphone samples */
 
-    uint8_t oversampleRate = configSettings->oversampleRate;
+    static void filter(int16_t *source, int16_t *dest, uint8_t sampleRateDivider, uint32_t size) {
 
-    uint8_t sampleRateDivider = configSettings->sampleRateDivider;
+        int32_t filteredOutput;
+        int32_t scaledPreviousFilterOutput;
 
-    while (oversampleRate < 16) {
-        oversampleRate = oversampleRate << 1;
-        bitsToShift += 1;
-    }
+        int index = 0;
 
-    while (sampleRateDivider > 1) {
-        sampleRateDivider = sampleRateDivider >> 1;
-        bitsToShift -= 1;
-    }
+        for (int i = 0; i < size; i += sampleRateDivider) {
 
-    /* Calculate recording parameters */
+            int32_t sample = 0;
 
-    uint32_t numberOfSamplesInHeader = sizeof(wavHeader) >> 1;
+            for (int j = 0; j < sampleRateDivider; j += 1) {
 
-    uint32_t numberOfSamples = configSettings->sampleRate / configSettings->sampleRateDivider * recordDuration;
-
-    /* Initialise microphone for recording */
-
-    AudioMoth_enableExternalSRAM();
-
-    AudioMoth_enableMicrophone(configSettings->gain, configSettings->clockDivider, configSettings->acquisitionCycles, configSettings->oversampleRate);
-
-    AudioMoth_initialiseDirectMemoryAccess(primaryBuffer, secondaryBuffer, NUMBER_OF_SAMPLES_IN_DMA_TRANSFER);
-
-    AudioMoth_startMicrophoneSamples(configSettings->sampleRate);
-
-    /* Initialise file system and open a new file */
-
-    RETURN_ON_ERROR(AudioMoth_enableFileSystem());
-
-    /* Open a file with the name as a UNIX time stamp in HEX */
-
-    sprintf(fileName, "%08X.WAV", (unsigned int)currentTime);
-
-    RETURN_ON_ERROR(AudioMoth_openFile(fileName));
-
-    /* Main record loop */
-
-    uint32_t samplesWritten = 0;
-
-    uint32_t buffersProcessed = 0;
-
-    uint32_t readBuffer = writeBuffer;
-
-    while (samplesWritten < numberOfSamples + numberOfSamplesInHeader && !recordingCancelled) {
-
-        while (readBuffer != writeBuffer && samplesWritten < numberOfSamples + numberOfSamplesInHeader && !recordingCancelled) {
-
-            /* Light LED during SD card write if appropriate */
-
-            if (enableLED) {
-
-                AudioMoth_setRedLED(true);
+                sample += source[i + j];
 
             }
 
-            /* Write the appropriate number of bytes to the SD card */
+            if (bitsToShift > 0) sample = sample << bitsToShift;
 
-            uint32_t numberOfSamplesToWrite = 0;
+            if (bitsToShift < 0) sample = sample >> -bitsToShift;
 
-            if (buffersProcessed >= NUMBER_OF_BUFFERS_TO_SKIP) {
+            scaledPreviousFilterOutput = (int32_t)(DC_BLOCKING_FACTOR * previousFilterOutput);
 
-                numberOfSamplesToWrite = MIN(numberOfSamples + numberOfSamplesInHeader - samplesWritten, NUMBER_OF_SAMPLES_IN_BUFFER);
+            filteredOutput = sample - previousSample + scaledPreviousFilterOutput;
 
-            }
+            dest[index++] = (int16_t)filteredOutput;
 
-            AudioMoth_writeToFile(buffers[readBuffer], 2 * numberOfSamplesToWrite);
+            previousFilterOutput = filteredOutput;
 
-            /* Increment buffer counters */
-
-            readBuffer = (readBuffer + 1) & (NUMBER_OF_BUFFERS - 1);
-
-            samplesWritten += numberOfSamplesToWrite;
-
-            buffersProcessed += 1;
-
-            /* Clear LED */
-
-            AudioMoth_setRedLED(false);
+            previousSample = (int32_t)sample;
 
         }
 
-        /* Sleep until next DMA transfer is complete */
-
-        AudioMoth_sleep();
-
     }
 
-    /* Initialise the WAV header */
+The `makeRecording` function initiates the collection of samples from the microphone and write the resulting WAV file to the microSD card. It starts by initialising the necessary buffers and flags.
 
-    samplesWritten = MAX(numberOfSamplesInHeader, samplesWritten);
+    /* Save recording to SD card */
 
-    setHeaderDetails(configSettings->sampleRate / configSettings->sampleRateDivider, samplesWritten - numberOfSamplesInHeader);
+    static void makeRecording(uint32_t currentTime, uint32_t recordDuration, bool enableLED) {
 
-    setHeaderComment(currentTime, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, configSettings->gain);
+        /* Initialise buffers */
 
-    /* Write the header */
+        writeBuffer = 0;
 
-    if (enableLED) {
+        writeBufferIndex = 0;
 
-        AudioMoth_setRedLED(true);
+        recordingCancelled = false;
+
+        buffers[0] = (int16_t*)AM_EXTERNAL_SRAM_START_ADDRESS;
+
+        for (int i = 1; i < NUMBER_OF_BUFFERS; i += 1) {
+            buffers[i] = buffers[i - 1] + NUMBER_OF_SAMPLES_IN_BUFFER;
+        }
+
+It then calculates the bit shift to be applied to each individual microphone sample. By default the ADC generates 12 bit samples. Hardware oversampling will increase this up to a maximum of 16 bits. The application ensures that all microphone samples are stored as 16 bit values to ensure the volume is consistent across different configurations.
+
+        /* Calculate the bits to shift */
+
+        bitsToShift = 0;
+
+        uint8_t oversampleRate = configSettings->oversampleRate;
+
+        uint8_t sampleRateDivider = configSettings->sampleRateDivider;
+
+        while (oversampleRate < 16) {
+            oversampleRate = oversampleRate << 1;
+            bitsToShift += 1;
+        }
+
+        while (sampleRateDivider > 1) {
+            sampleRateDivider = sampleRateDivider >> 1;
+            bitsToShift -= 1;
+        }
+
+The number of samples to be collected, and the size of the WAV file header, in terms of samples, are then calculated.
+
+        /* Calculate recording parameters */
+
+        uint32_t numberOfSamplesInHeader = sizeof(wavHeader) >> 1;
+
+        uint32_t numberOfSamples = configSettings->sampleRate / configSettings->sampleRateDivider * recordDuration;
+
+The external SRAM and microphone is then enabled and the collection of microphone samples started at the set sample rate.
+
+        /* Initialise microphone for recording */
+
+        AudioMoth_enableExternalSRAM();
+
+        AudioMoth_enableMicrophone(configSettings->gain, configSettings->clockDivider, configSettings->acquisitionCycles, configSettings->oversampleRate);
+
+        AudioMoth_initialiseDirectMemoryAccess(primaryBuffer, secondaryBuffer, NUMBER_OF_SAMPLES_IN_DMA_TRANSFER);
+
+        AudioMoth_startMicrophoneSamples(configSettings->sampleRate);
+
+The microSD card is powered up and the file system initialised.An error at this point most likely means that there is not a writable microSD card in the device. 
+
+        /* Initialise file system and open a new file */
+
+        RETURN_ON_ERROR(AudioMoth_enableFileSystem());
+
+A new file is opened whose filename is the current time expressed as a 32-bit hexadecimal number.
+
+        /* Open a file with the name as a UNIX time stamp in HEX */
+
+        sprintf(fileName, "%08X.WAV", (unsigned int)currentTime);
+
+        RETURN_ON_ERROR(AudioMoth_openFile(fileName));
+
+The main recording loop then starts.
+
+        /* Main record loop */
+
+        uint32_t samplesWritten = 0;
+
+        uint32_t buffersProcessed = 0;
+
+        uint32_t readBuffer = writeBuffer;
+
+The outer loop continues until the required samples have been written to the microSD card or the recording is cancelled.
+
+        while (samplesWritten < numberOfSamples + numberOfSamplesInHeader && !recordingCancelled) {
+
+The inner loop waits until the writeBuffer is ahead of the readBuffer and then writes samples to the microSD card.
+
+            while (readBuffer != writeBuffer && samplesWritten < numberOfSamples + numberOfSamplesInHeader && !recordingCancelled) {
+
+If appropriate the red LED is switched on to indicate that a recording is taking place.
+
+                /* Light LED during SD card write if appropriate */
+
+                if (enableLED) {
+
+                    AudioMoth_setRedLED(true);
+
+                }
+
+The first buffer of samples is not written to the microSD card to ensure that the DC blocking filter has reached equilibrium.
+
+                /* Write the appropriate number of bytes to the SD card */
+
+                uint32_t numberOfSamplesToWrite = 0;
+
+                if (buffersProcessed >= NUMBER_OF_BUFFERS_TO_SKIP) {
+
+                    numberOfSamplesToWrite = MIN(numberOfSamples + numberOfSamplesInHeader - samplesWritten, NUMBER_OF_SAMPLES_IN_BUFFER);
+
+                }
+
+                AudioMoth_writeToFile(buffers[readBuffer], 2 * numberOfSamplesToWrite);
+
+After writing the various counters and buffer indexes are updated.
+
+                /* Increment buffer counters */
+
+                readBuffer = (readBuffer + 1) & (NUMBER_OF_BUFFERS - 1);
+
+                samplesWritten += numberOfSamplesToWrite;
+
+                buffersProcessed += 1;
+
+The red LED is now switched off.
+
+                /* Clear LED */
+
+                AudioMoth_setRedLED(false);
+
+            }
+
+The device can now sleep. It will wake on the next DMA interrupt, and will then either write further samples, or return to sleep immediately.
+    
+            /* Sleep until next DMA transfer is complete */
+
+            AudioMoth_sleep();
+
+        }
+    
+At this point all the data has been written to the microSD card but the file has no header. The header information is first updated.
+
+        /* Initialise the WAV header */
+
+        samplesWritten = MAX(numberOfSamplesInHeader, samplesWritten);
+
+        setHeaderDetails(configSettings->sampleRate / configSettings->sampleRateDivider, samplesWritten - numberOfSamplesInHeader);
+
+        setHeaderComment(currentTime, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, configSettings->gain);
+
+Agin, if appropriate the red LED is switched on to indicate that a recording is taking place.
+
+        /* Write the header */
+
+        if (enableLED) {
+
+            AudioMoth_setRedLED(true);
+
+        }
+
+The header is then written at the start of the file overwriting the additional `numberOfSamplesInHeader` samples collected and leaving `numberOfSamples` samples present.
+
+        AudioMoth_seekInFile(0);
+
+        AudioMoth_writeToFile(&wavHeader, sizeof(wavHeader));
+
+        AudioMoth_setRedLED(false);
+
+The file is then closed and the function returns.
+
+        /* Close the file */
+
+        AudioMoth_closeFile();
 
     }
-
-    AudioMoth_seekInFile(0);
-
-    AudioMoth_writeToFile(&wavHeader, sizeof(wavHeader));
-
-    AudioMoth_setRedLED(false);
-
-    /* Close the file */
-
-    AudioMoth_closeFile();
-
-}
 
 When using scheduled recordings the application must determine when the next recording should take place and how long it should be. Recordings that overrun the end of a recording period are automatically truncated. If the switch is moved to CUSTOM mode whilst the time is already inside one of the recording periods, the recording will wait for the appropriate cycle to start to ensure that the time stamps of recordings on this and subsequent days match.
 
