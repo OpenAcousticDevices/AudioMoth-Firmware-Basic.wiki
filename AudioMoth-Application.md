@@ -427,39 +427,43 @@ Finally, the device determines how long it should power down for whilst waiting 
 
     }
 
+The application code must also provide interrupt handling routines. The simplest of these is the switch change handler which simply sets the `recordingCancelled` flag.
 
+    /* AudioMoth handlers */
 
-/* AudioMoth handlers */
+    inline void AudioMoth_handleSwitchInterrupt() {
 
-inline void AudioMoth_handleSwitchInterrupt() {
-
-    recordingCancelled = true;
-
-}
-
-inline void AudioMoth_handleMicrophoneInterrupt(int16_t sample) { }
-
-inline void AudioMoth_handleDirectMemoryAccessInterrupt(bool isPrimaryBuffer, int16_t **nextBuffer) {
-
-    int16_t *source = secondaryBuffer;
-
-    if (isPrimaryBuffer) source = primaryBuffer;
-
-    /* Update the current buffer index and write buffer */
-
-    filter(source, buffers[writeBuffer] + writeBufferIndex, configSettings->sampleRateDivider, NUMBER_OF_SAMPLES_IN_DMA_TRANSFER);
-
-    writeBufferIndex += NUMBER_OF_SAMPLES_IN_DMA_TRANSFER / configSettings->sampleRateDivider;
-
-    if (writeBufferIndex == NUMBER_OF_SAMPLES_IN_BUFFER) {
-
-        writeBufferIndex = 0;
-
-        writeBuffer = (writeBuffer + 1) & (NUMBER_OF_BUFFERS - 1);
+        recordingCancelled = true;
 
     }
 
-}
+The application uses direct memory transfer and thus the microphone interrupt routine is left empty since it is not used.
+
+    inline void AudioMoth_handleMicrophoneInterrupt(int16_t sample) { }
+
+The direct memory access interrupt copies the microphone samples out of the DMA buffers and into the circular buffer after applying a DC filter. In this application oversampling is done in software. Thus to record at 48kHz the device samples at 384kHz and `sampleRateDivider` is set to 8. The addition of raw microphone samples and the DC filtering is performed by the `filter` function called here.
+
+    inline void AudioMoth_handleDirectMemoryAccessInterrupt(bool isPrimaryBuffer, int16_t **nextBuffer) {
+
+        int16_t *source = secondaryBuffer;
+
+        if (isPrimaryBuffer) source = primaryBuffer;
+
+        /* Update the current buffer index and write buffer */
+
+        filter(source, buffers[writeBuffer] + writeBufferIndex, configSettings->sampleRateDivider, NUMBER_OF_SAMPLES_IN_DMA_TRANSFER);
+
+        writeBufferIndex += NUMBER_OF_SAMPLES_IN_DMA_TRANSFER / configSettings->sampleRateDivider;
+
+        if (writeBufferIndex == NUMBER_OF_SAMPLES_IN_BUFFER) {
+
+            writeBufferIndex = 0;
+
+            writeBuffer = (writeBuffer + 1) & (NUMBER_OF_BUFFERS - 1);
+
+        }
+
+    }
 
 inline void AudioMoth_usbApplicationPacketRequested(uint32_t messageType, uint8_t *transmitBuffer, uint32_t size) {
 
