@@ -1,256 +1,285 @@
-The descriptio
+The code here is an annotated description of the default AudioMoth application intended to serve as an example for others wishing to developed AudioMoth applications.
 
+The code starts by including standard headers along with the AudioMoth library header
 
-#include <time.h>
-#include <stdio.h>
-#include <stdint.h>
-#include <string.h>
-#include <stdbool.h>
+    #include <time.h>
+    #include <stdio.h>
+    #include <stdint.h>
+    #include <string.h>
+    #include <stdbool.h>
 
-#include "audioMoth.h"
+    #include "audioMoth.h"
 
-/* Sleep and LED constants */
+Next some constants determining the timing of LED flashes are defined.
 
-#define DEFAULT_WAIT_INTERVAL               1
+    /* Sleep and LED constants */
 
-#define WAITING_LED_FLASH_INTERVAL          2
-#define WAITING_LED_FLASH_DURATION          1
+    #define DEFAULT_WAIT_INTERVAL               1
 
-#define LOW_BATTERY_LED_FLASHES             10
+    #define WAITING_LED_FLASH_INTERVAL          2
+    #define WAITING_LED_FLASH_DURATION          1
 
-#define SHORT_LED_FLASH_DURATION            100
-#define LONG_LED_FLASH_DURATION             500
+    #define LOW_BATTERY_LED_FLASHES             10
 
-/* Useful time constants */
+    #define SHORT_LED_FLASH_DURATION            100
+    #define LONG_LED_FLASH_DURATION             500
 
-#define SECONDS_IN_MINUTE                   60
-#define SECONDS_IN_HOUR                     (60 * SECONDS_IN_MINUTE)
-#define SECONDS_IN_DAY                      (24 * SECONDS_IN_HOUR)
+Along with some useful time constants.
 
-/* SRAM buffer constants */
+    /* Useful time constants */
 
-#define NUMBER_OF_BUFFERS                   8
-#define EXTERNAL_SRAM_SIZE_IN_SAMPLES       (AM_EXTERNAL_SRAM_SIZE_IN_BYTES / 2)
-#define NUMBER_OF_SAMPLES_IN_BUFFER         (EXTERNAL_SRAM_SIZE_IN_SAMPLES / NUMBER_OF_BUFFERS)
-#define NUMBER_OF_SAMPLES_IN_DMA_TRANSFER   1024
-#define NUMBER_OF_BUFFERS_TO_SKIP           1
+    #define SECONDS_IN_MINUTE                   60
+    #define SECONDS_IN_HOUR                     (60 * SECONDS_IN_MINUTE)
+    #define SECONDS_IN_DAY                      (24 * SECONDS_IN_HOUR)
 
-/* WAV header constant */
+To make write microphones samples to the microSD card, whilst simultaneously receiving them from the microphone, an eight partition circular buffer is used. The first buffer of any recording is skipped to allow the DC filtering to reach equilibrium.
 
-#define PCM_FORMAT                          1
-#define RIFF_ID_LENGTH                      4
-#define LENGTH_OF_COMMENT                   128
+    /* SRAM buffer constants */
 
-/* USB configuration constant */
+    #define NUMBER_OF_BUFFERS                   8
+    #define EXTERNAL_SRAM_SIZE_IN_SAMPLES       (AM_EXTERNAL_SRAM_SIZE_IN_BYTES / 2)
+    #define NUMBER_OF_SAMPLES_IN_BUFFER         (EXTERNAL_SRAM_SIZE_IN_SAMPLES / NUMBER_OF_BUFFERS)
+    #define NUMBER_OF_SAMPLES_IN_DMA_TRANSFER   1024
+    #define NUMBER_OF_BUFFERS_TO_SKIP           1
 
-#define MAX_START_STOP_PERIODS              5
+A number of other useful constants are defined dealing with the WAV header, the maximum number of start-stop periods that are allowed to be configured, and the constant used in the DC filter routine.
 
-/* DC filter constant */
+    /* WAV header constant */
 
-#define DC_BLOCKING_FACTOR                  0.995f
+    #define PCM_FORMAT                          1
+    #define RIFF_ID_LENGTH                      4
+    #define LENGTH_OF_COMMENT                   128
 
-/* Useful macros */
+    /* USB configuration constant */
+ 
+    #define MAX_START_STOP_PERIODS              5
 
-#define FLASH_LED(led, duration) { \
-    AudioMoth_set ## led ## LED(true); \
-    AudioMoth_delay(duration); \
-    AudioMoth_set ## led ## LED(false); \
-}
+    /* DC filter constant */
 
-#define RETURN_ON_ERROR(fn) { \
-    bool success = (fn); \
-    if (success != true) { \
-        recordingCancelled = true; \
-        FLASH_LED(Both, LONG_LED_FLASH_DURATION) \
-        return; \
-    } \
-}
+    #define DC_BLOCKING_FACTOR                  0.995f
 
-#define SAVE_SWITCH_POSITION_AND_POWER_DOWN(duration) { \
-    *previousSwitchPosition = switchPosition; \
-    AudioMoth_powerDownAndWake(duration, true); \
-}
+A number of macros are defined to remove boiler plate code later in the application.
 
-#define MAX(a,b) (((a) > (b)) ? (a) : (b))
+    /* Useful macros */
 
-#define MIN(a,b) (((a) < (b)) ? (a) : (b))
+    #define FLASH_LED(led, duration) { \
+        AudioMoth_set ## led ## LED(true); \
+        AudioMoth_delay(duration); \
+        AudioMoth_set ## led ## LED(false); \
+    }
 
-/* WAV header */
+    #define RETURN_ON_ERROR(fn) { \
+        bool success = (fn); \
+        if (success != true) { \
+            recordingCancelled = true; \
+            FLASH_LED(Both, LONG_LED_FLASH_DURATION) \
+            return; \
+        } \
+    }
 
-#pragma pack(push, 1)
+    #define SAVE_SWITCH_POSITION_AND_POWER_DOWN(duration) { \
+        *previousSwitchPosition = switchPosition; \
+        AudioMoth_powerDownAndWake(duration, true); \
+    }
 
-typedef struct {
-    char id[RIFF_ID_LENGTH];
-    uint32_t size;
-} chunk_t;
+    #define MAX(a,b) (((a) > (b)) ? (a) : (b))
 
-typedef struct {
-    chunk_t icmt;
-    char comment[LENGTH_OF_COMMENT];
-} icmt_t;
+    #define MIN(a,b) (((a) < (b)) ? (a) : (b))
 
-typedef struct {
-    uint16_t format;
-    uint16_t numberOfChannels;
-    uint32_t samplesPerSecond;
-    uint32_t bytesPerSecond;
-    uint16_t bytesPerCapture;
-    uint16_t bitsPerSample;
-} wavFormat_t;
+The header of the WAV file is defined in a series of data structures, and a static default header is provided.
 
-typedef struct {
-    chunk_t riff;
-    char format[RIFF_ID_LENGTH];
-    chunk_t fmt;
-    wavFormat_t wavFormat;
-    chunk_t list;
-    char info[RIFF_ID_LENGTH];
-    icmt_t icmt;
-    chunk_t data;
-} wavHeader_t;
+    /* WAV header */
 
-#pragma pack(pop)
+    #pragma pack(push, 1)
 
-static wavHeader_t wavHeader = {
-    .riff = {.id = "RIFF", .size = 0},
-    .format = "WAVE",
-    .fmt = {.id = "fmt ", .size = sizeof(wavFormat_t)},
-    .wavFormat = {.format = PCM_FORMAT, .numberOfChannels = 1, .samplesPerSecond = 0, .bytesPerSecond = 0, .bytesPerCapture = 2, .bitsPerSample = 16},
-    .list = {.id = "LIST", .size = RIFF_ID_LENGTH + sizeof(icmt_t)},
-    .info = "INFO",
-    .icmt = {.icmt.id = "ICMT", .icmt.size = LENGTH_OF_COMMENT, .comment = ""},
-    .data = {.id = "data", .size = 0}
-};
+    typedef struct {
+        char id[RIFF_ID_LENGTH];
+        uint32_t size;
+    } chunk_t;
 
-void setHeaderDetails(uint32_t sampleRate, uint32_t numberOfSamples) {
+    typedef struct {
+        chunk_t icmt;
+        char comment[LENGTH_OF_COMMENT];
+    } icmt_t;
 
-    wavHeader.wavFormat.samplesPerSecond = sampleRate;
-    wavHeader.wavFormat.bytesPerSecond = 2 * sampleRate;
-    wavHeader.data.size = 2 * numberOfSamples;
-    wavHeader.riff.size = 2 * numberOfSamples + sizeof(wavHeader_t) - sizeof(chunk_t);
+    typedef struct {
+        uint16_t format;
+        uint16_t numberOfChannels;
+        uint32_t samplesPerSecond;
+        uint32_t bytesPerSecond;
+        uint16_t bytesPerCapture;
+        uint16_t bitsPerSample;
+    } wavFormat_t;
 
-}
+    typedef struct {
+        chunk_t riff;
+        char format[RIFF_ID_LENGTH];
+        chunk_t fmt;
+        wavFormat_t wavFormat;
+        chunk_t list;
+        char info[RIFF_ID_LENGTH];
+        icmt_t icmt;
+        chunk_t data;
+    } wavHeader_t;
 
-void setHeaderComment(uint32_t currentTime, uint8_t *serialNumber, uint32_t gain) {
+    #pragma pack(pop)
 
-    time_t rawtime = currentTime;
+    static wavHeader_t wavHeader = {
+        .riff = {.id = "RIFF", .size = 0},
+        .format = "WAVE",
+        .fmt = {.id = "fmt ", .size = sizeof(wavFormat_t)},
+        .wavFormat = {.format = PCM_FORMAT, .numberOfChannels = 1, .samplesPerSecond = 0, .bytesPerSecond = 0, .bytesPerCapture = 2, .bitsPerSample = 16},
+        .list = {.id = "LIST", .size = RIFF_ID_LENGTH + sizeof(icmt_t)},
+        .info = "INFO",
+        .icmt = {.icmt.id = "ICMT", .icmt.size = LENGTH_OF_COMMENT, .comment = ""},
+        .data = {.id = "data", .size = 0}
+    };
 
-    struct tm *time = gmtime(&rawtime);
+Two utility functions allow details in the header to be updated. These include setting the sample rate and length of the recording, and also writing the unique ID of the device, the time stamp of the recording, and the battery state of the device into the comment field of the header.
 
-    char *comment = wavHeader.icmt.comment;
+    void setHeaderDetails(uint32_t sampleRate, uint32_t numberOfSamples) {
 
-    AM_batteryState_t batteryState = AudioMoth_getBatteryState();
+        wavHeader.wavFormat.samplesPerSecond = sampleRate;
+        wavHeader.wavFormat.bytesPerSecond = 2 * sampleRate;
+        wavHeader.data.size = 2 * numberOfSamples;
+        wavHeader.riff.size = 2 * numberOfSamples + sizeof(wavHeader_t) - sizeof(chunk_t);
 
-    sprintf(comment, "Recorded at %02d:%02d:%02d %02d/%02d/%04d (UTC) by AudioMoth %08X%08X at gain setting %d while battery state was ",
+    }
+
+    void setHeaderComment(uint32_t currentTime, uint8_t *serialNumber, uint32_t gain) {
+
+        time_t rawtime = currentTime;
+
+        struct tm *time = gmtime(&rawtime);
+
+        char *comment = wavHeader.icmt.comment;
+
+        AM_batteryState_t batteryState = AudioMoth_getBatteryState();
+
+        sprintf(comment, "Recorded at %02d:%02d:%02d %02d/%02d/%04d (UTC) by AudioMoth %08X%08X at gain setting %d while battery state was ",
             time->tm_hour, time->tm_min, time->tm_sec, time->tm_mday, 1 + time->tm_mon, 1900 + time->tm_year,
             (unsigned int)(serialNumber + 8), (unsigned int)serialNumber, (unsigned int)gain);
 
-    comment += 110;
+        comment += 110;
 
-    if (batteryState == AM_BATTERY_LOW) {
+        if (batteryState == AM_BATTERY_LOW) {
 
-        sprintf(comment, "< 3.6V");
+            sprintf(comment, "< 3.6V");
 
-    } else if (batteryState >= AM_BATTERY_FULL) {
+        } else if (batteryState >= AM_BATTERY_FULL) {
 
-        sprintf(comment, "> 5.0V");
+            sprintf(comment, "> 5.0V");
 
-    } else {
+        } else {
 
-        batteryState += 35;
+            batteryState += 35;
 
-        sprintf(comment, "%01d.%01dV", batteryState / 10, batteryState % 10);
+            sprintf(comment, "%01d.%01dV", batteryState / 10, batteryState % 10);
+
+        }
 
     }
 
-}
+The device is configured by data structures exchanged over USB. The application code must define the format of this data structure and provide a static default data structure.
 
-/* USB configuration data structure */
+    /* USB configuration data structure */
 
-#pragma pack(push, 1)
+    #pragma pack(push, 1)
 
-typedef struct {
-    uint16_t startMinutes;
-    uint16_t stopMinutes;
-} startStopPeriod_t;
+    typedef struct {
+        uint16_t startMinutes;
+        uint16_t stopMinutes;
+    } startStopPeriod_t;
 
-typedef struct {
-    uint32_t time;
-    uint8_t gain;
-    uint8_t clockDivider;
-    uint8_t acquisitionCycles;
-    uint8_t oversampleRate;
-    uint32_t sampleRate;
-    uint8_t sampleRateDivider;
-    uint16_t sleepDuration;
-    uint16_t recordDuration;
-    uint8_t enableLED;
-    uint8_t activeStartStopPeriods;
-    startStopPeriod_t startStopPeriods[MAX_START_STOP_PERIODS];
-} configSettings_t;
+    typedef struct {
+        uint32_t time;
+        uint8_t gain;
+        uint8_t clockDivider;
+        uint8_t acquisitionCycles;
+        uint8_t oversampleRate;
+        uint32_t sampleRate;
+        uint8_t sampleRateDivider;
+        uint16_t sleepDuration;
+        uint16_t recordDuration;
+        uint8_t enableLED;
+        uint8_t activeStartStopPeriods;
+        startStopPeriod_t startStopPeriods[MAX_START_STOP_PERIODS];
+    } configSettings_t;
 
-#pragma pack(pop)
+    #pragma pack(pop)
 
-configSettings_t defaultConfigSettings = {
-    .time = 0,
-    .gain = 2,
-    .clockDivider = 4,
-    .acquisitionCycles = 16,
-    .oversampleRate = 1,
-    .sampleRate = 384000,
-    .sampleRateDivider = 8,
-    .sleepDuration = 0,
-    .recordDuration = 60,
-    .enableLED = 1,
-    .activeStartStopPeriods = 0,
-    .startStopPeriods = {
-        {.startMinutes = 60, .stopMinutes = 120},
-        {.startMinutes = 300, .stopMinutes = 420},
-        {.startMinutes = 540, .stopMinutes = 600},
-        {.startMinutes = 720, .stopMinutes = 780},
-        {.startMinutes = 900, .stopMinutes = 960}
-    }
-};
+    configSettings_t defaultConfigSettings = {
+        .time = 0,
+        .gain = 2,
+        .clockDivider = 4,
+        .acquisitionCycles = 16,
+        .oversampleRate = 1,
+        .sampleRate = 384000,
+        .sampleRateDivider = 8,
+        .sleepDuration = 0,
+        .recordDuration = 60,
+        .enableLED = 1,
+        .activeStartStopPeriods = 0,
+        .startStopPeriods = {
+            {.startMinutes = 60, .stopMinutes = 120},
+            {.startMinutes = 300, .stopMinutes = 420},
+            {.startMinutes = 540, .stopMinutes = 600},
+            {.startMinutes = 720, .stopMinutes = 780},
+            {.startMinutes = 900, .stopMinutes = 960}
+        }
+    };
 
-uint32_t *previousSwitchPosition = (uint32_t*)AM_BACKUP_DOMAIN_START_ADDRESS;
+Since the application repeatedly powers down the AudioMoth it is necessary to store a number of variables in persistent memory. This includes the configuration data structure that is currently active. To do so, pointers to the variables are declared in the backup domain sector of SRAM using the definition provided by the AudioMoth library.
 
-uint32_t *timeOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 4);
+    uint32_t *previousSwitchPosition = (uint32_t*)AM_BACKUP_DOMAIN_START_ADDRESS;
 
-uint32_t *durationOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 8);
+    uint32_t *timeOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 4);
 
-configSettings_t *configSettings = (configSettings_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 12);
+    uint32_t *durationOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 8);
 
-/* DC filter variables */
+    configSettings_t *configSettings = (configSettings_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 12);
 
-static int8_t bitsToShift;
+The DC filter removes any DC offset from the microphone samples. It uses a small number of global variables.
 
-static int32_t previousSample;
-static int32_t previousFilterOutput;
+    /* DC filter variables */
 
-/* SRAM buffer variables */
+    static int8_t bitsToShift;
 
-static volatile uint32_t writeBuffer;
-static volatile uint32_t writeBufferIndex;
+    static int32_t previousSample;
+    static int32_t previousFilterOutput;
 
-static volatile bool recordingCancelled;
+Similarly, the circular buffer uses a small number of variables to indicate which buffer is currently being written to, whether the recording has been cancelled due to changing the switch position, and the location of the partitions of the circular buffer. Note that a number of these are `volatile` as their values is changed inside an interrupt routine.
 
-static int16_t* buffers[NUMBER_OF_BUFFERS];
+    /* SRAM buffer variables */
 
-/* DMA buffers */
+    static volatile uint32_t writeBuffer;
+    static volatile uint32_t writeBufferIndex;
 
-static int16_t primaryBuffer[NUMBER_OF_SAMPLES_IN_DMA_TRANSFER];
-static int16_t secondaryBuffer[NUMBER_OF_SAMPLES_IN_DMA_TRANSFER];
+    static volatile bool recordingCancelled;
 
-/* Current recording file name */
+    static int16_t* buffers[NUMBER_OF_BUFFERS];
 
-static char fileName[13];
+The application uses direct memory access to write samples from the microphone into memory. Two buffers are declared for these transfers.
 
-/* Function prototypes */
+    /* DMA buffers */
 
-static void flashLedToIndicateBatteryLife(void);
-static void makeRecording(uint32_t currentTime, uint32_t recordDuration, bool enableLED);
-static void filter(int16_t *source, int16_t *dest, uint8_t sampleRateDivider, uint32_t size);
-static void scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecording, uint32_t *durationOfNextRecording);
+    static int16_t primaryBuffer[NUMBER_OF_SAMPLES_IN_DMA_TRANSFER];
+    static int16_t secondaryBuffer[NUMBER_OF_SAMPLES_IN_DMA_TRANSFER];
+
+The hexadecimal Unix time is used as the file name of the WAV recordings. A global variable reserves space for this file name.
+ 
+    /* Current recording file name */
+
+    static char fileName[13];
+
+A small number of function prototypes are declared.
+
+    /* Function prototypes */
+
+    static void flashLedToIndicateBatteryLife(void);
+    static void makeRecording(uint32_t currentTime, uint32_t recordDuration, bool enableLED);
+    static void filter(int16_t *source, int16_t *dest, uint8_t sampleRateDivider, uint32_t size);
+    static void scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecording, uint32_t *durationOfNextRecording);
 
 /* Main function */
 
@@ -750,4 +779,3 @@ static void flashLedToIndicateBatteryLife(void){
     }
 
 }
-
