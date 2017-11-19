@@ -1,0 +1,1 @@
+AudioMoth is a low-cost, full-spectrum acoustic logger, based on the Silicon Labs Gecko processor range. The AudioMoth firmware builds on the AudioMoth library to implement an acoustic logger, supporting a range of sampling rates, that allows recordings to be scheduled in multiple periods. The wiki here provides an annotated description of this code.
