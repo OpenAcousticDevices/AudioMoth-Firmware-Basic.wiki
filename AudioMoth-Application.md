@@ -658,124 +658,128 @@ static void makeRecording(uint32_t currentTime, uint32_t recordDuration, bool en
 
 }
 
-static void scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecording, uint32_t *durationOfNextRecording) {
+When using scheduled recordings the application must determine when the next recording should take place and how long it should be. Recordings that overrun the end of a recording period are automatically truncated. If the switch is moved to CUSTOM mode whilst the time is already inside one of the recording periods, the recording will wait for the appropriate cycle to start to ensure that the time stamps of recordings on this and subsequent days match.
 
-    /* Check number of active state stop periods */
+    static void scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecording, uint32_t *durationOfNextRecording) {
 
-    if (configSettings->activeStartStopPeriods > MAX_START_STOP_PERIODS) {
+        /* Check number of active state stop periods */
 
-        configSettings->activeStartStopPeriods = MAX_START_STOP_PERIODS;
+        if (configSettings->activeStartStopPeriods > MAX_START_STOP_PERIODS) {
 
-    }
+            configSettings->activeStartStopPeriods = MAX_START_STOP_PERIODS;
+    
+        }
 
-    /* No active periods */
+        /* No active periods */
 
-    if (configSettings->activeStartStopPeriods == 0) {
+        if (configSettings->activeStartStopPeriods == 0) {
 
-        *timeOfNextRecording = UINT32_MAX;
+            *timeOfNextRecording = UINT32_MAX;
 
-        *durationOfNextRecording = configSettings->recordDuration;
-
-        return;
-
-    }
-
-    /* Calculate the number of seconds of this day */
-
-    time_t rawtime = currentTime;
-
-    struct tm *time = gmtime(&rawtime);
-
-    uint32_t currentSeconds = SECONDS_IN_HOUR * time->tm_hour + SECONDS_IN_MINUTE * time->tm_min + time->tm_sec;
-
-    /* Check each active start stop period */
-
-    uint32_t durationOfCycle = configSettings->recordDuration + configSettings->sleepDuration;
-
-    for (uint32_t i = 0; i < configSettings->activeStartStopPeriods; i += 1) {
-
-        startStopPeriod_t *period = configSettings->startStopPeriods + i;
-
-        /* Calculate the start and stop time of the current period */
-
-        uint32_t startSeconds = SECONDS_IN_MINUTE * period->startMinutes;
-
-        uint32_t stopSeconds = SECONDS_IN_MINUTE * period->stopMinutes;
-
-        /* Calculate time to next period or time to next start in this period */
-
-        if (currentSeconds < startSeconds) {
-
-            *timeOfNextRecording = currentTime + (startSeconds - currentSeconds);
-
-            *durationOfNextRecording = MIN(configSettings->recordDuration, stopSeconds - startSeconds);
+            *durationOfNextRecording = configSettings->recordDuration;
 
             return;
 
-        } else if (currentSeconds < stopSeconds) {
+        }
 
-            uint32_t cycles = (currentSeconds - startSeconds + durationOfCycle) / durationOfCycle;
+        /* Calculate the number of seconds of this day */
 
-            uint32_t secondsFromStartOfPeriod = cycles * durationOfCycle;
+        time_t rawtime = currentTime;
 
-            if (secondsFromStartOfPeriod < stopSeconds - startSeconds) {
+        struct tm *time = gmtime(&rawtime);
 
-                *timeOfNextRecording = currentTime + (startSeconds - currentSeconds) + secondsFromStartOfPeriod;
+        uint32_t currentSeconds = SECONDS_IN_HOUR * time->tm_hour + SECONDS_IN_MINUTE * time->tm_min + time->tm_sec;
 
-                *durationOfNextRecording = MIN(configSettings->recordDuration, stopSeconds - startSeconds - secondsFromStartOfPeriod);
+        /* Check each active start stop period */
+
+        uint32_t durationOfCycle = configSettings->recordDuration + configSettings->sleepDuration;
+
+        for (uint32_t i = 0; i < configSettings->activeStartStopPeriods; i += 1) {
+
+            startStopPeriod_t *period = configSettings->startStopPeriods + i;
+
+            /* Calculate the start and stop time of the current period */
+
+            uint32_t startSeconds = SECONDS_IN_MINUTE * period->startMinutes;
+
+            uint32_t stopSeconds = SECONDS_IN_MINUTE * period->stopMinutes;
+
+            /* Calculate time to next period or time to next start in this period */
+
+            if (currentSeconds < startSeconds) {
+
+                *timeOfNextRecording = currentTime + (startSeconds - currentSeconds);
+
+                *durationOfNextRecording = MIN(configSettings->recordDuration, stopSeconds - startSeconds);
 
                 return;
+
+            } else if (currentSeconds < stopSeconds) {
+
+                uint32_t cycles = (currentSeconds - startSeconds + durationOfCycle) / durationOfCycle;
+
+                uint32_t secondsFromStartOfPeriod = cycles * durationOfCycle;
+
+                if (secondsFromStartOfPeriod < stopSeconds - startSeconds) {
+
+                    *timeOfNextRecording = currentTime + (startSeconds - currentSeconds) + secondsFromStartOfPeriod;
+    
+                    *durationOfNextRecording = MIN(configSettings->recordDuration, stopSeconds - startSeconds - secondsFromStartOfPeriod);
+
+                    return;
+
+                }
+
+            }
+
+        }
+
+        /* Calculate time until first period tomorrow */
+
+        startStopPeriod_t *firstPeriod = configSettings->startStopPeriods;
+
+        uint32_t startSeconds = SECONDS_IN_MINUTE * firstPeriod->startMinutes;
+
+        uint32_t stopSeconds = SECONDS_IN_MINUTE * firstPeriod->stopMinutes;
+    
+        *timeOfNextRecording = currentTime + (SECONDS_IN_DAY - currentSeconds) + startSeconds;
+
+        *durationOfNextRecording = MIN(configSettings->recordDuration, stopSeconds - startSeconds);
+
+    }
+
+When the switch position is moved into the USB position, the application flashes the red LED to indicate the current battery state (four times for full and once for low). If the battery voltage is too low for normal operation the red LED will flash ten times in quick succession.
+
+    static void flashLedToIndicateBatteryLife(void){
+
+        uint32_t numberOfFlashes = LOW_BATTERY_LED_FLASHES;
+
+        AM_batteryState_t batteryState = AudioMoth_getBatteryState();
+
+        /* Set number of flashes according to battery state */
+
+        if (batteryState > AM_BATTERY_LOW) {
+
+            numberOfFlashes = (batteryState >= AM_BATTERY_4V6) ? 4 : (batteryState >= AM_BATTERY_4V4) ? 3 : (batteryState >= AM_BATTERY_4V0) ? 2 : 1;
+
+        }
+
+        /* Flash LED */
+
+        for (uint32_t i = 0; i < numberOfFlashes; i += 1) {
+
+            FLASH_LED(Red, SHORT_LED_FLASH_DURATION)
+
+            if (numberOfFlashes == LOW_BATTERY_LED_FLASHES) {
+
+                AudioMoth_delay(SHORT_LED_FLASH_DURATION);
+
+            } else {
+
+                AudioMoth_delay(LONG_LED_FLASH_DURATION);
 
             }
 
         }
 
     }
-
-    /* Calculate time until first period tomorrow */
-
-    startStopPeriod_t *firstPeriod = configSettings->startStopPeriods;
-
-    uint32_t startSeconds = SECONDS_IN_MINUTE * firstPeriod->startMinutes;
-
-    uint32_t stopSeconds = SECONDS_IN_MINUTE * firstPeriod->stopMinutes;
-
-    *timeOfNextRecording = currentTime + (SECONDS_IN_DAY - currentSeconds) + startSeconds;
-
-    *durationOfNextRecording = MIN(configSettings->recordDuration, stopSeconds - startSeconds);
-
-}
-
-static void flashLedToIndicateBatteryLife(void){
-
-    uint32_t numberOfFlashes = LOW_BATTERY_LED_FLASHES;
-
-    AM_batteryState_t batteryState = AudioMoth_getBatteryState();
-
-    /* Set number of flashes according to battery state */
-
-    if (batteryState > AM_BATTERY_LOW) {
-
-        numberOfFlashes = (batteryState >= AM_BATTERY_4V6) ? 4 : (batteryState >= AM_BATTERY_4V4) ? 3 : (batteryState >= AM_BATTERY_4V0) ? 2 : 1;
-
-    }
-
-    /* Flash LED */
-
-    for (uint32_t i = 0; i < numberOfFlashes; i += 1) {
-
-        FLASH_LED(Red, SHORT_LED_FLASH_DURATION)
-
-        if (numberOfFlashes == LOW_BATTERY_LED_FLASHES) {
-
-            AudioMoth_delay(SHORT_LED_FLASH_DURATION);
-
-        } else {
-
-            AudioMoth_delay(LONG_LED_FLASH_DURATION);
-
-        }
-
-    }
-
-}
