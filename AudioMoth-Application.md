@@ -281,135 +281,153 @@ A small number of function prototypes are declared.
     static void filter(int16_t *source, int16_t *dest, uint8_t sampleRateDivider, uint32_t size);
     static void scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecording, uint32_t *durationOfNextRecording);
 
-/* Main function */
+The main function starts by initialising the device and checking the switch position.
 
-int main(void) {
+    * Main function */
 
-    /* Initialise device */
+    int main(void) {
 
-    AudioMoth_initialise();
+        /* Initialise device */
 
-    AudioMoth_setUpDebugOutput();
+        AudioMoth_initialise();
 
-    while (true) printf("Hello\n");
+        AM_switchPosition_t switchPosition = AudioMoth_getSwitchPosition();
 
-    AM_switchPosition_t switchPosition = AudioMoth_getSwitchPosition();
+If this is the first time the device is powered up after a reset (typically when first inserting the batteries), the timing of the next recording is cleared, and the default configuration data structure is copied into the persistent area of SRAM.
 
-    if (AudioMoth_isInitialPowerUp()) {
+        if (AudioMoth_isInitialPowerUp()) {
 
-        *timeOfNextRecording = 0;
+            *timeOfNextRecording = 0;
 
-        *durationOfNextRecording = 0;
+            *durationOfNextRecording = 0;
 
-        *previousSwitchPosition = AM_SWITCH_NONE;
+            *previousSwitchPosition = AM_SWITCH_NONE;
 
-        memcpy(configSettings, &defaultConfigSettings, sizeof(configSettings_t));
+            memcpy(configSettings, &defaultConfigSettings, sizeof(configSettings_t));
 
-    } else {
+If the switch has been changed since the last power up, and is now in the USB position, then the LED are flashed to indicate the battery state.
 
-        /* Indicate battery state is not initial power up and switch has been moved into USB */
+        } else {
 
-        if (switchPosition != *previousSwitchPosition && switchPosition == AM_SWITCH_USB) {
+            /* Indicate battery state is not initial power up and switch has been moved into USB */
 
-            flashLedToIndicateBatteryLife();
+            if (switchPosition != *previousSwitchPosition && switchPosition == AM_SWITCH_USB) {
+
+                flashLedToIndicateBatteryLife();
+
+            }
+
+        }
+    
+The behaviour of the device now depends on the switch position. If the switch is in the USB position then the `handleUSB` function is called. This function blocks until the switch position is changed (waiting in a low power state if the USB cable is unplugged) and then powers down the device, setting the real time counter to wake up again after a few seconds.
+
+        /* Handle the case that the switch is in USB position  */
+
+        if (switchPosition == AM_SWITCH_USB) {
+
+            AudioMoth_handleUSB();
+
+            SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
 
         }
 
-    }
+If the switch is in the CUSTOM position and either the time has not been set or their are no active start and stop periods, then the device should flash both LED to warn the user, and powers down the device, setting the real time counter to wake up again after a few seconds.
 
-    /* Handle the case that the switch is in USB position  */
+        /* Handle the case that the switch is in CUSTOM position but the time has not been set */
 
-    if (switchPosition == AM_SWITCH_USB) {
+        if (switchPosition == AM_SWITCH_CUSTOM && (AudioMoth_hasTimeBeenSet() == false || configSettings->activeStartStopPeriods == 0)) {
 
-        AudioMoth_handleUSB();
+            FLASH_LED(Both, SHORT_LED_FLASH_DURATION)
 
-        SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
+            SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
 
-    }
+        }
 
-    /* Handle the case that the switch is in CUSTOM position but the time has not been set */
+If the conditions above are met, or the switch is in the DEFAULT position, the device checks to see if it should start a new recording. If the switch is in the DEFAULT position, and has changed since the last wake-up, a recording is scheduled immediately. If the switch is in the CUSTOM position, and has changed since the last wake-up, the `scheduleRecording` function is used to determine when the recording should take place.
 
-    if (switchPosition == AM_SWITCH_CUSTOM && (AudioMoth_hasTimeBeenSet() == false || configSettings->activeStartStopPeriods == 0)) {
+        /* Calculate time of next recording if switch has changed position */
 
-        FLASH_LED(Both, SHORT_LED_FLASH_DURATION)
+        uint32_t currentTime = AudioMoth_getTime();
 
-        SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
+        if (switchPosition != *previousSwitchPosition) {
 
-    }
+             if (switchPosition == AM_SWITCH_DEFAULT) {
 
-    /* Calculate time of next recording if switch has changed position */
+                 /* Set parameters to start recording now */
 
-    uint32_t currentTime = AudioMoth_getTime();
+                 *timeOfNextRecording = currentTime;
 
-    if (switchPosition != *previousSwitchPosition) {
+                 *durationOfNextRecording = configSettings->recordDuration;
 
-         if (switchPosition == AM_SWITCH_DEFAULT) {
+             } else {
 
-             /* Set parameters to start recording now */
+                 /* Determine starting time and duration of next recording */
 
-             *timeOfNextRecording = currentTime;
+                 scheduleRecording(currentTime, timeOfNextRecording, durationOfNextRecording);
 
-             *durationOfNextRecording = configSettings->recordDuration;
+             }
 
-         } else {
+        }
 
-             /* Determine starting time and duration of next recording */
+The recording is then started if the current time is greater or equal to the scheduled time of the recording. The red LED that flashes whilst recording is enabled if the switch is in the DEFAULT position. If the switch is in the CUSTOM position the configuration settings are used to determine if the LED should be enabled.
 
-             scheduleRecording(currentTime, timeOfNextRecording, durationOfNextRecording);
+        /* Make recording if appropriate */
 
-         }
+        bool enableLED = (switchPosition == AM_SWITCH_DEFAULT) || configSettings->enableLED;
 
-    }
+        if (currentTime >= *timeOfNextRecording) {
 
-    /* Make recording if appropriate */
+            makeRecording(currentTime, *durationOfNextRecording, enableLED);
 
-    bool enableLED = (switchPosition == AM_SWITCH_DEFAULT) || configSettings->enableLED;
+The `makeRecording` function will block until the recording is complete. Normally this will mean that the recording has completed normally, but may be because the recording was cancelled by changing the switch position. In either case, the time of the next recording is determined, depending on the current time and the switch position, either CUSTOM or DEFAULT.
 
-    if (currentTime >= *timeOfNextRecording) {
+            if (switchPosition == AM_SWITCH_DEFAULT) {
 
-        makeRecording(currentTime, *durationOfNextRecording, enableLED);
+	        /* Set parameters to start recording after sleep period */
 
-		if (switchPosition == AM_SWITCH_DEFAULT) {
+		if (!recordingCancelled) {
 
-			/* Set parameters to start recording after sleep period */
-
-			if (!recordingCancelled) {
-
-				*timeOfNextRecording = currentTime + configSettings->recordDuration + configSettings->sleepDuration;
-
-			}
-
-		} else {
-
-			/* Determine starting time and duration of next recording */
-
-			scheduleRecording(currentTime, timeOfNextRecording, durationOfNextRecording);
+		    *timeOfNextRecording = currentTime + configSettings->recordDuration + configSettings->sleepDuration;
 
 		}
 
-    } else if (enableLED) {
+	    } else {
 
-        /* Flash LED to indicate waiting */
+		/* Determine starting time and duration of next recording */
 
-        FLASH_LED(Green, WAITING_LED_FLASH_DURATION)
+		scheduleRecording(currentTime, timeOfNextRecording, durationOfNextRecording);
+
+	    }
+
+If it is not yet time to make a recording the green LED is flashed to indicate that the device is waiting to start one.
+
+        } else if (enableLED) {
+
+            /* Flash LED to indicate waiting */
+
+            FLASH_LED(Green, WAITING_LED_FLASH_DURATION)
+
+        }
+
+Finally, the device determines how long it should power down for whilst waiting for the next recording. 
+
+        /* Determine how long to power down */
+
+        uint32_t secondsToSleep = 0;
+
+        if (*timeOfNextRecording > currentTime) {
+
+            secondsToSleep = MIN(*timeOfNextRecording - currentTime, WAITING_LED_FLASH_INTERVAL);
+
+        }
+
+        /* Power down */
+
+        SAVE_SWITCH_POSITION_AND_POWER_DOWN(secondsToSleep);
 
     }
 
-    /* Determine how long to power down */
 
-    uint32_t secondsToSleep = 0;
-
-    if (*timeOfNextRecording > currentTime) {
-
-        secondsToSleep = MIN(*timeOfNextRecording - currentTime, WAITING_LED_FLASH_INTERVAL);
-
-    }
-
-    /* Power down */
-
-    SAVE_SWITCH_POSITION_AND_POWER_DOWN(secondsToSleep);
-
-}
 
 /* AudioMoth handlers */
 
