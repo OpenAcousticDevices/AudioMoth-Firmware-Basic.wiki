@@ -32,7 +32,7 @@ Along with some useful time constants.
     #define SECONDS_IN_HOUR                     (60 * SECONDS_IN_MINUTE)
     #define SECONDS_IN_DAY                      (24 * SECONDS_IN_HOUR)
 
-To make write microphones samples to the microSD card, whilst simultaneously receiving them from the microphone, an eight partition circular buffer is used. The first buffer of any recording is skipped to allow the DC filtering to reach equilibrium.
+To write microphones samples to the microSD card, whilst simultaneously receiving them from the microphone, an eight partition circular buffer is used. The first buffer of any recording is skipped to allow the DC filtering to reach equilibrium.
 
     /* SRAM buffer constants */
 
@@ -135,7 +135,7 @@ The header of the WAV file is defined in a series of data structures, and a stat
         .data = {.id = "data", .size = 0}
     };
 
-Two utility functions allow details in the header to be updated. These include setting the sample rate and length of the recording, and also writing the unique ID of the device, the time stamp of the recording, and the battery state of the device into the comment field of the header.
+Two utility functions allow details in the header to be updated. These include setting the sample rate and length of the recording, and also writing the unique ID of the device, the timestamp of the recording, and the battery state of the device into the comment field of the header.
 
     void setHeaderDetails(uint32_t sampleRate, uint32_t numberOfSamples) {
 
@@ -248,7 +248,7 @@ The DC filter removes any DC offset from the microphone samples. It uses a small
     static int32_t previousSample;
     static int32_t previousFilterOutput;
 
-Similarly, the circular buffer uses a small number of variables to indicate which buffer is currently being written to, whether the recording has been cancelled due to changing the switch position, and the location of the partitions of the circular buffer. Note that a number of these are `volatile` as their values is changed inside an interrupt routine.
+Similarly, the circular buffer uses a small number of variables to indicate which buffer is currently being written to, whether the recording has been cancelled due to changing the switch position, and the location of the partitions of the circular buffer. Note that a number of these are `volatile` as their values are changed inside an interrupt routine.
 
     /* SRAM buffer variables */
 
@@ -331,7 +331,7 @@ The behaviour of the device now depends on the switch position. If the switch is
 
         }
 
-If the switch is in the CUSTOM position and either the time has not been set or their are no active start and stop periods, then the device should flash both LED to warn the user, and powers down the device, setting the real time counter to wake up again after a few seconds.
+If the switch is in the CUSTOM position and either the time has not been set or their are no active start and stop periods, then the device should flash both LED to warn the user, and power down the device, setting the real time counter to wake up again after a few seconds.
 
         /* Handle the case that the switch is in CUSTOM position but the time has not been set */
 
@@ -584,7 +584,7 @@ It then calculates the bit shift to be applied to each individual microphone sam
             bitsToShift -= 1;
         }
 
-The number of samples to be collected, and the size of the WAV file header, in terms of samples, are then calculated.
+The number of samples to be collected and the size of the WAV file header, in terms of samples, are then calculated.
 
         /* Calculate recording parameters */
 
@@ -592,7 +592,7 @@ The number of samples to be collected, and the size of the WAV file header, in t
 
         uint32_t numberOfSamples = configSettings->sampleRate / configSettings->sampleRateDivider * recordDuration;
 
-The external SRAM and microphone is then enabled and the collection of microphone samples started at the set sample rate.
+The external SRAM and microphone are then enabled and the collection of microphone samples started at the set sample rate.
 
         /* Initialise microphone for recording */
 
@@ -604,7 +604,7 @@ The external SRAM and microphone is then enabled and the collection of microphon
 
         AudioMoth_startMicrophoneSamples(configSettings->sampleRate);
 
-The microSD card is powered up and the file system initialised.An error at this point most likely means that there is not a writable microSD card in the device. 
+The microSD card is powered up and the file system initialised. An error at this point most likely means that there is not a writable microSD card in the device. 
 
         /* Initialise file system and open a new file */
 
@@ -636,7 +636,7 @@ The inner loop waits until the writeBuffer is ahead of the readBuffer and then w
 
             while (readBuffer != writeBuffer && samplesWritten < numberOfSamples + numberOfSamplesInHeader && !recordingCancelled) {
 
-If appropriate the red LED is switched on to indicate that a recording is taking place.
+If appropriate, the red LED is switched on to indicate that a recording is taking place.
 
                 /* Light LED during SD card write if appropriate */
 
@@ -660,7 +660,7 @@ The first buffer of samples is not written to the microSD card to ensure that th
 
                 AudioMoth_writeToFile(buffers[readBuffer], 2 * numberOfSamplesToWrite);
 
-After writing the various counters and buffer indexes are updated.
+After writing the various counters the buffer indexes are updated.
 
                 /* Increment buffer counters */
 
