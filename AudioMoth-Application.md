@@ -170,23 +170,23 @@ void setHeaderComment(uint32_t currentTime, uint8_t *serialNumber, uint32_t gain
 
     AM_batteryState_t batteryState = AudioMoth_getBatteryState();
 
-    sprintf(comment, "Recorded at %02d:%02d:%02d %02d/%02d/%04d (UTC) by AudioMoth %08X%08X at gain setting %d while battery state was ", time->tm_hour, time->tm_min, time->tm_sec, time->tm_mday, 1 + time->tm_mon, 1900 + time->tm_year, (unsigned int)(serialNumber + 8), (unsigned int)serialNumber, (unsigned int)gain);
+    sprintf(comment, "Recorded at %02d:%02d:%02d %02d/%02d/%04d (UTC) by AudioMoth %08X%08X at gain setting %d while battery state was ", time->tm_hour, time->tm_min, time->tm_sec, time->tm_mday, 1 + time->tm_mon, 1900 + time->tm_year, (unsigned int)*((uint32_t*)serialNumber + 1), (unsigned int)*((uint32_t*)serialNumber), (unsigned int)gain);
 
     comment += 110;
 
     if (batteryState == AM_BATTERY_LOW) {
 
-        sprintf(comment, "< 3.6V");
+        sprintf(comment, "< 3.6V.");
 
     } else if (batteryState >= AM_BATTERY_FULL) {
 
-        sprintf(comment, "> 5.0V");
+        sprintf(comment, "> 5.0V.");
 
     } else {
 
         batteryState += 35;
 
-        sprintf(comment, "%01d.%01dV", batteryState / 10, batteryState % 10);
+        sprintf(comment, "%01d.%01dV.", batteryState / 10, batteryState % 10);
 
     }
 
@@ -294,7 +294,17 @@ The hexadecimal Unix time is used as the file name of the WAV recordings. A glob
 ```C
 /* Current recording file name */
 
-static char fileName[13];
+static char fileName[20];
+```
+
+We also store the firmware version and description for later retrieval.
+
+```C
+/* Firmware version and description */
+
+static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 2, 0};
+
+static uint8_t firmwareDescription[AM_FIRMWARE_DESCRIPTION_LENGTH] = "AudioMoth-Firmware-Basic";
 ```
 
 A small number of function prototypes are declared.
@@ -518,6 +528,24 @@ inline void AudioMoth_handleDirectMemoryAccessInterrupt(bool isPrimaryBuffer, in
 }
 ```
 
+The application must handle requests for the firmware version and description.
+
+```C
+/* AudioMoth USB message handlers */
+
+void AudioMoth_usbFirmwareVersionRequested(uint8_t **firmwareVersionPtr) {
+
+    *firmwareVersionPtr = firmwareVersion;
+
+}
+
+void AudioMoth_usbFirmwareDescriptionRequested(uint8_t **firmwareDescriptionPtr) {
+
+    *firmwareDescriptionPtr = firmwareDescription;
+
+}
+```
+
 The application must also handle the request and receipt of application specific USB packets. While the AudioMoth library supports requesting the time, unique ID and battery state as separate messages, here we also support a custom packet that provides all the data in one go.
 
 ```C
@@ -538,6 +566,14 @@ inline void AudioMoth_usbApplicationPacketRequested(uint32_t messageType, uint8_
     AM_batteryState_t batteryState = AudioMoth_getBatteryState();
 
     memcpy(transmitBuffer + 5 + AM_UNIQUE_ID_SIZE_IN_BYTES, &batteryState, 1);
+
+    /* Copy the firmware version to the USB packet */
+
+    memcpy(transmitBuffer + 6 + AM_UNIQUE_ID_SIZE_IN_BYTES, firmwareVersion, AM_FIRMWARE_VERSION_LENGTH);
+
+    /* Copy the firmware description to the USB packet */
+
+    memcpy(transmitBuffer + 6 + AM_UNIQUE_ID_SIZE_IN_BYTES + AM_FIRMWARE_VERSION_LENGTH, firmwareDescription, AM_FIRMWARE_DESCRIPTION_LENGTH);
 
 }
 ```
@@ -562,7 +598,7 @@ inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t
 }
 ```
 
-The raw samples from the microphone often have a small DC offset which is removed with a DC blocking filter. The filter calculates the sum of the `sampleRateDivider` raw samples, and then applies a bit shift to generate 16 bit samples. The value of `bitsToShift` is determined in the `makeRecording` function using the values defined in the configuration data structure (specifically the `sampleRateDivider` and `oversampleRate`.
+The raw samples from the microphone often have a small DC offset which is removed with a DC blocking filter. The filter calculates the sum of the `sampleRateDivider` raw samples, and then applies a bit shift to limit the precision to 16 bit values. The value of `bitsToShift` is determined in the `makeRecording` function using the values defined in the configuration data structure (specifically the `sampleRateDivider` and `oversampleRate`.
 
 ```C
 /* Remove DC offset from the microphone samples */
@@ -584,15 +620,29 @@ static void filter(int16_t *source, int16_t *dest, uint8_t sampleRateDivider, ui
 
         }
 
-        if (bitsToShift > 0) sample = sample << bitsToShift;
+        if (bitsToShift > 0) {
 
-        if (bitsToShift < 0) sample = sample >> -bitsToShift;
+            sample = sample >> bitsToShift;
+
+        }
 
         scaledPreviousFilterOutput = (int32_t)(DC_BLOCKING_FACTOR * previousFilterOutput);
 
         filteredOutput = sample - previousSample + scaledPreviousFilterOutput;
 
-        dest[index++] = (int16_t)filteredOutput;
+        if (filteredOutput > INT16_MAX) {
+
+            dest[index++] = INT16_MAX;
+
+        } else if (filteredOutput < INT16_MIN) {
+
+            dest[index++] = INT16_MIN;
+
+        } else {
+
+            dest[index++] = (int16_t)filteredOutput;
+
+        }
 
         previousFilterOutput = filteredOutput;
 
@@ -624,25 +674,18 @@ static void makeRecording(uint32_t currentTime, uint32_t recordDuration, bool en
     }
 ```
 
-It then calculates the bit shift to be applied to each individual microphone sample. By default the ADC generates 12 bit samples. Hardware oversampling will increase this up to a maximum of 16 bits. The application ensures that all microphone samples are stored as 16 bit values to ensure the volume is consistent across different configurations.
+It then calculates the bit shift to be applied to each individual microphone sample. By default the ADC generates 12 bit samples. Hardware or software oversampling will increase this and the application ensures that all microphone samples are stored in their true precision, up to a limit of 16-bit values.
 
 ```C
     /* Calculate the bits to shift */
 
     bitsToShift = 0;
 
-    uint8_t oversampleRate = configSettings->oversampleRate;
+    uint16_t oversampling = configSettings->oversampleRate * configSettings->sampleRateDivider;
 
-    uint8_t sampleRateDivider = configSettings->sampleRateDivider;
-
-    while (oversampleRate < 16) {
-        oversampleRate = oversampleRate << 1;
+    while (oversampling > 16) {
+        oversampling = oversampling >> 1;
         bitsToShift += 1;
-    }
-
-    while (sampleRateDivider > 1) {
-        sampleRateDivider = sampleRateDivider >> 1;
-        bitsToShift -= 1;
     }
 ```
 
@@ -675,17 +718,29 @@ The microSD card is powered up and the file system initialised. An error at this
 ```C
     /* Initialise file system and open a new file */
 
+    if (enableLED) {
+
+        AudioMoth_setRedLED(true);
+
+    }
+
     RETURN_ON_ERROR(AudioMoth_enableFileSystem());
 ```
 
-A new file is opened whose filename is the current time expressed as a 32-bit hexadecimal number.
+A new file is opened whose filename is the current time expressed as time stamp using the long-file name (LFN) feature of the file system.
 
 ```C
     /* Open a file with the name as a UNIX time stamp in HEX */
 
-    sprintf(fileName, "%08X.WAV", (unsigned int)currentTime);
+    time_t rawtime = currentTime;
+
+    struct tm *time = gmtime(&rawtime);
+
+    sprintf(fileName, "%04d%02d%02d_%02d%02d%02d.WAV", 1900 + time->tm_year, time->tm_mon + 1, time->tm_mday, time->tm_hour, time->tm_min, time->tm_sec);
 
     RETURN_ON_ERROR(AudioMoth_openFile(fileName));
+
+    AudioMoth_setRedLED(false);
 ```
 
 The main recording loop then starts.
@@ -737,7 +792,7 @@ The first buffer of samples is not written to the microSD card to ensure that th
 
             }
 
-            AudioMoth_writeToFile(buffers[readBuffer], 2 * numberOfSamplesToWrite);
+            RETURN_ON_ERRORAudioMoth_writeToFile(buffers[readBuffer], 2 * numberOfSamplesToWrite));
 ```
 
 After writing the various counters the buffer indexes are updated.
@@ -799,11 +854,9 @@ Again, if appropriate the red LED is switched on to indicate that a recording is
 The header is then written at the start of the file overwriting the additional `numberOfSamplesInHeader` samples collected and leaving `numberOfSamples` samples present.
 
 ```C
-    AudioMoth_seekInFile(0);
+    RETURN_ON_ERROR(AudioMoth_seekInFile(0));
 
-    AudioMoth_writeToFile(&wavHeader, sizeof(wavHeader));
-
-    AudioMoth_setRedLED(false);
+    RETURN_ON_ERROR(AudioMoth_writeToFile(&wavHeader, sizeof(wavHeader)));
 ```
 
 The file is then closed and the function returns.
@@ -811,7 +864,9 @@ The file is then closed and the function returns.
 ```C
     /* Close the file */
 
-    AudioMoth_closeFile();
+    RETURN_ON_ERROR(AudioMoth_closeFile());
+
+    AudioMoth_setRedLED(false);
 
 }
 ```
