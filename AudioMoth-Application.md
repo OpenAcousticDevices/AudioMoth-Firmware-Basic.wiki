@@ -303,7 +303,7 @@ static int16_t primaryBuffer[NUMBER_OF_SAMPLES_IN_DMA_TRANSFER];
 static int16_t secondaryBuffer[NUMBER_OF_SAMPLES_IN_DMA_TRANSFER];
 ```
 
-The hexadecimal Unix time is used as the file name of the WAV recordings. A global variable reserves space for this file name.
+The file name of the WAV recordings is the timestamp of the recording. A global variable reserves space for this file name.
  
 ```C
 /* Current recording file name */
@@ -756,7 +756,7 @@ The microSD card is powered up and the file system initialised. An error at this
 A new file is opened whose filename is the current time expressed as time stamp using the long-file name (LFN) feature of the file system.
 
 ```C
-    /* Open a file with the name as a UNIX time stamp in HEX */
+     /* Open a file with the name as a timestamp in local time */
 
     time_t rawtime = currentTime + configSettings->timezone * SECONDS_IN_HOUR;
 
