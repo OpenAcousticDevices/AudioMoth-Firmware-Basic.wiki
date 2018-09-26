@@ -758,7 +758,7 @@ A new file is opened whose filename is the current time expressed as time stamp 
 ```C
     /* Open a file with the name as a UNIX time stamp in HEX */
 
-    time_t rawtime = currentTime;
+    time_t rawtime = currentTime + configSettings->timezone * SECONDS_IN_HOUR;
 
     struct tm *time = gmtime(&rawtime);
 
