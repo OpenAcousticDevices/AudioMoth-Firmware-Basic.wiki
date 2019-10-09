@@ -176,9 +176,9 @@ void setHeaderDetails(uint32_t sampleRate, uint32_t numberOfSamples) {
 
 }
 
-void setHeaderComment(uint32_t currentTime, int8_t timezone, uint8_t *serialNumber, uint32_t gain, AM_batteryState_t batteryState, bool batteryVoltageLow, bool switchPositionChanged) {
+void setHeaderComment(uint32_t currentTime, int8_t timezoneHours, int8_t timezoneMinutes, uint8_t *serialNumber, uint32_t gain, AM_batteryState_t batteryState, bool batteryVoltageLow, bool switchPositionChanged) {
 
-    time_t rawtime = currentTime + timezone * SECONDS_IN_HOUR;
+    time_t rawtime = currentTime + timezoneHours * SECONDS_IN_HOUR + timezoneMinutes + SECONDS_IN_MINUTE;
 
     struct tm *time = gmtime(&rawtime);
 
@@ -196,13 +196,19 @@ void setHeaderComment(uint32_t currentTime, int8_t timezone, uint8_t *serialNumb
 
     comment += 36;
 
-    if (timezone < 0) sprintf(comment, "%d", timezone);
+    if (timezoneHours < 0) sprintf(comment, "%d", timezoneHours);
 
-    if (timezone > 0) sprintf(comment, "+%d", timezone);
+    if (timezoneHours > 0) sprintf(comment, "+%d", timezoneHours);
 
-    if (timezone < 0 || timezone > 0) comment += 2;
+    if (timezoneHours < 0 || timezoneHours > 0) comment += 2;
 
-    if (timezone < -9 || timezone > 9) comment += 1;
+    if (timezoneHours < -9 || timezoneHours > 9) comment += 1;
+
+    if (timezoneMinutes < 0) sprintf(comment, ":%2d", -timezoneMinutes);
+
+    if (timezoneMinutes > 0) sprintf(comment, ":%2d", timezoneMinutes);
+
+    if (timezoneMinutes < 0 || timezoneMinutes > 0) comment += 3;
 
     sprintf(comment, ") by %s at gain setting %d while battery state was ", artist, (unsigned int)gain);
 
@@ -276,7 +282,10 @@ typedef struct {
     uint8_t enableLED;
     uint8_t activeStartStopPeriods;
     startStopPeriod_t startStopPeriods[MAX_START_STOP_PERIODS];
-    int8_t timezone;
+    int8_t timezoneHours;
+    uint8_t enableBatteryCheck;
+    uint8_t disableBatteryLevelDisplay;
+    int8_t timezoneMinutes;
 } configSettings_t;
 
 #pragma pack(pop)
@@ -300,22 +309,23 @@ configSettings_t defaultConfigSettings = {
         {.startMinutes = 720, .stopMinutes = 780},
         {.startMinutes = 900, .stopMinutes = 960}
     },
-    .timezone = 0,
+    .timezoneHours = 0,
     .enableBatteryCheck = 0,
-    .disableBatteryLevelDisplay = 0
+    .disableBatteryLevelDisplay = 0,
+    .timezoneMinutes = 0
 };
 ```
 
 Since the application repeatedly powers down the AudioMoth it is necessary to store a number of variables in persistent memory. This includes the configuration data structure that is currently active. To do so, pointers to the variables are declared in the backup domain sector of SRAM using the definition provided by the AudioMoth library.
 
 ```C
-uint32_t *previousSwitchPosition = (uint32_t*)AM_BACKUP_DOMAIN_START_ADDRESS;
+static uint32_t *previousSwitchPosition = (uint32_t*)AM_BACKUP_DOMAIN_START_ADDRESS;
 
-uint32_t *timeOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 4);
+static uint32_t *timeOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 4);
 
-uint32_t *durationOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 8);
+static uint32_t *durationOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 8);
 
-configSettings_t *configSettings = (configSettings_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 12);
+static configSettings_t *configSettings = (configSettings_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 12);
 ```
 
 The DC filter removes any DC offset from the microphone samples. It uses a small number of global variables.
@@ -366,7 +376,7 @@ We also store the firmware version and description for later retrieval.
 ```C
 /* Firmware version and description */
 
-static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 2, 1};
+static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 2, 2};
 
 static uint8_t firmwareDescription[AM_FIRMWARE_DESCRIPTION_LENGTH] = "AudioMoth-Firmware-Basic";
 ```
@@ -380,6 +390,35 @@ static void flashLedToIndicateBatteryLife(void);
 static void makeRecording(uint32_t currentTime, uint32_t recordDuration, bool enableLED);
 static void filter(int16_t *source, int16_t *dest, uint8_t sampleRateDivider, uint32_t size);
 static AM_recordingState_t scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecording, uint32_t *durationOfNextRecording);
+```
+The backup domain is used to store the configuration when the processor is in energy mode 4. This area of SRAM consists of memory mapped 32-bit registers and we need to be careful to only write 32-bit values to these addresses as the STRB and STRH instructions corrupt the other bytes of these registers. Since we can't trust memcpy to do the right thing, we provide our own functions here. Note that copyFromBackupDomain isn't strictly required, but is provided for symmetry.
+
+```C
+/* Functions of copy to and from the backup domain */
+
+static void copyFromBackupDomain(uint8_t *dst, uint32_t *src, uint32_t length) {
+
+    for (uint32_t i = 0; i < length; i += 1) {
+        *(dst + i) = *((uint8_t*)src + i);
+    }
+
+}
+
+static void copyToBackupDomain(uint32_t *dst, uint8_t *src, uint32_t length) {
+
+    uint32_t value = 0;
+
+    for (uint32_t i = 0; i < length / 4; i += 1) {
+        *(dst + i) = *((uint32_t*)src + i);
+    }
+
+    for (uint32_t i = 0; i < length % 4; i += 1) {
+        value = (value << 8) + *(src + length - 1 - i);
+    }
+
+    *(dst + length / 4) = value;
+
+}
 ```
 
 The main function starts by initialising the device and checking the switch position.
@@ -569,9 +608,11 @@ We application code must provide the timezone to the AudioMoth library so that t
 ```C
 /* Time zone handler */
 
-void AudioMoth_timezoneRequested(int8_t *timezone) {
+inline void AudioMoth_timezoneRequested(int8_t *timezoneHours, int8_t *timezoneMinutes) {
 
-    *timezone = configSettings->timezone;
+    *timezoneHours = configSettings->timezoneHours;
+
+    *timezoneMinutes = configSettings->timezoneMinutes;
 
 }
 ```
@@ -677,11 +718,11 @@ inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t
 
     /* Copy the USB packet contents to the back-up register data structure location */
 
-    memcpy(configSettings, receiveBuffer + 1, sizeof(configSettings_t));
+    copyToBackupDomain((uint32_t*)configSettings,  receiveBuffer + 1, sizeof(configSettings_t));
 
     /* Copy the back-up register data structure to the USB packet */
 
-    memcpy(transmitBuffer + 1, configSettings, sizeof(configSettings_t));
+    opyFromBackupDomain(transmitBuffer + 1, (uint32_t*)configSettings, sizeof(configSettings_t));
 
     /* Set the time */
 
@@ -957,7 +998,7 @@ At this point all the data has been written to the microSD card but the file has
 
     setHeaderDetails(configSettings->sampleRate / configSettings->sampleRateDivider, samplesWritten - numberOfSamplesInHeader);
 
-    setHeaderComment(currentTime, configSettings->timezone, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, configSettings->gain);
+    setHeaderComment(currentTime, configSettings->timezoneHours, configSettings->timezoneMinutes, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, configSettings->gain);
 ```
 
 Again, if appropriate the red LED is switched on to indicate that a recording is taking place.
@@ -1011,15 +1052,11 @@ static void scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecordin
 
     /* Check number of active state stop periods */
 
-    if (configSettings->activeStartStopPeriods > MAX_START_STOP_PERIODS) {
-
-        configSettings->activeStartStopPeriods = MAX_START_STOP_PERIODS;
-    
-    }
+    uint32_t activeStartStopPeriods = MIN(configSettings->activeStartStopPeriods, MAX_START_STOP_PERIODS);
 
     /* No active periods */
 
-    if (configSettings->activeStartStopPeriods == 0) {
+    if (activeStartStopPeriods == 0) {
 
         *timeOfNextRecording = UINT32_MAX;
 
@@ -1041,7 +1078,7 @@ static void scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecordin
 
     uint32_t durationOfCycle = configSettings->recordDuration + configSettings->sleepDuration;
 
-    for (uint32_t i = 0; i < configSettings->activeStartStopPeriods; i += 1) {
+    for (uint32_t i = 0; i < activeStartStopPeriods; i += 1) {
 
         startStopPeriod_t *period = configSettings->startStopPeriods + i;
 
