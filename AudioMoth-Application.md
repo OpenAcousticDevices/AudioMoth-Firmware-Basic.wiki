@@ -446,7 +446,7 @@ If this is the first time the device is powered up after a reset (typically when
 
         *previousSwitchPosition = AM_SWITCH_NONE;
 
-        memcpy(configSettings, &defaultConfigSettings, sizeof(configSettings_t));
+        copyToBackupDomain((uint32_t*)configSettings, (uint8_t*)&defaultConfigSettings, sizeof(configSettings_t));
 ```
 
 If the switch has been changed since the last power up, and is now in the USB position, then the LED are flashed to indicate the battery state.
