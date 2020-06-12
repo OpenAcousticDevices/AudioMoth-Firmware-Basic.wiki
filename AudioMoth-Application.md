@@ -757,10 +757,10 @@ The behaviour of the device now depends on the switch position. If the switch is
     }
 ```
 
-If the switch is in the CUSTOM position and either the time has not been set or their are no active start and stop periods, then the device should flash both LED to warn the user, and power down the device, setting the real time counter to wake up again after a few seconds.
+If the switch is in the CUSTOM position and either the time has not been set or there are no active start and stop periods, then the device should flash both LED to warn the user, and power down the device, setting the real time counter to wake up again after a few seconds.
 
 ```C
-    /* Handle the case that the switch is in CUSTOM position but the time has not been set or their are no active recording periods */
+    /* Handle the case that the switch is in CUSTOM position but the time has not been set or there are no active recording periods */
 
     if (switchPosition == AM_SWITCH_CUSTOM && (AudioMoth_hasTimeBeenSet() == false || configSettings->activeStartStopPeriods == 0)) {
 
