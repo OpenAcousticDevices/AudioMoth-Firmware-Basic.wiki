@@ -27,10 +27,6 @@ Next some useful time and type constants are defined.
 #define BITS_PER_BYTE                       8
 #define UINT32_SIZE_IN_BITS                 32
 #define UINT32_SIZE_IN_BYTES                4
-
-/* File size constants */
-
-#define MAXIMUM_WAV_FILE_SIZE              (UINT32_MAX - 1)
 ```
 
 Followed by period definitions.
@@ -80,6 +76,10 @@ A constant defines the length of the buffer used for threshold recordings.
 A number of other useful constants are defined dealing with the WAV header, the maximum number of start-stop periods that are allowed to be configured, and the constant used in the DC filter routine.
 
 ```C
+/* File size constants */
+
+#define MAXIMUM_WAV_FILE_SIZE              (UINT32_MAX - 1)
+
 /* WAV header constant */
 
 #define PCM_FORMAT                          1
