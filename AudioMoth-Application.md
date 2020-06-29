@@ -27,6 +27,10 @@ Next some useful time and type constants are defined.
 #define BITS_PER_BYTE                       8
 #define UINT32_SIZE_IN_BITS                 32
 #define UINT32_SIZE_IN_BYTES                4
+
+/* File size constants */
+
+#define MAXIMUM_WAV_FILE_SIZE              (UINT32_MAX - 1)
 ```
 
 Followed by period definitions.
@@ -153,8 +157,7 @@ We use an enumeration to keep track of the recording state and the filter used.
 ```C
 /* Recording state enumeration */
 
-typedef enum {RECORDING_OKAY, SWITCH_CHANGED, SDCARD_WRITE_ERROR, BATTERY_CHECK} AM_recordingState_t;
-
+typedef enum {RECORDING_OKAY, FILE_SIZE_LIMITED, SUPPLY_VOLTAGE_LOW, SWITCH_CHANGED, SDCARD_WRITE_ERROR} AM_recordingState_t;
 /* Filter type enumeration */
 
 typedef enum {NO_FILTER, LOW_PASS_FILTER, BAND_PASS_FILTER, HIGH_PASS_FILTER} AM_filterType_t;
@@ -230,7 +233,7 @@ void setHeaderDetails(uint32_t sampleRate, uint32_t numberOfSamples) {
 
 }
 
-static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_t timezoneHours, int8_t timezoneMinutes, uint8_t *serialNumber, uint32_t gain, AM_extendedBatteryState_t extendedBatteryState, int32_t temperature, bool supplyVoltageLow, bool switchPositionChanged, uint32_t amplitudeThreshold, AM_filterType_t filterType, uint32_t lowerFilterFreq, uint32_t higherFilterFreq) {
+static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_t timezoneHours, int8_t timezoneMinutes, uint8_t *serialNumber, uint32_t gain, AM_extendedBatteryState_t extendedBatteryState, int32_t temperature, bool switchPositionChanged, bool supplyVoltageLow, bool fileSizeLimited, uint32_t amplitudeThreshold, AM_filterType_t filterType, uint32_t lowerFilterFreq, uint32_t higherFilterFreq) {
 
     time_t rawtime = currentTime + timezoneHours * SECONDS_IN_HOUR + timezoneMinutes * SECONDS_IN_MINUTE;
 
@@ -314,17 +317,21 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
 
     }
 
-    if (supplyVoltageLow || switchPositionChanged) {
+    if (supplyVoltageLow || switchPositionChanged || fileSizeLimited) {
 
         comment += sprintf(comment, " Recording cancelled before completion due to ");
 
-        if (supplyVoltageLow) {
+        if (switchPositionChanged) {
+
+            comment += sprintf(comment, "change of switch position.");
+
+        } else if (supplyVoltageLow) {
 
             comment += sprintf(comment, "low voltage.");
 
-        } else if (switchPositionChanged) {
+        } else if (fileSizeLimited) {
 
-            comment += sprintf(comment, "change of switch position.");
+            comment += sprintf(comment, "file size limit.");
 
         }
 
@@ -798,19 +805,19 @@ If the conditions above are met, or the switch is in the DEFAULT position, the d
 
          /* Schedule the next recording */
 
-         if (switchPosition == AM_SWITCH_DEFAULT) {
+         if (switchPosition == AM_SWITCH_CUSTOM) {
 
-             /* Set parameters to start recording now */
+             scheduleRecording(currentTime, timeOfNextRecording, durationOfNextRecording);
+
+         }
+
+         /* Set parameters to start recording now */
+
+         if (switchPosition == AM_SWITCH_DEFAULT) {
 
              *timeOfNextRecording = currentTime;
 
-             *durationOfNextRecording = configSettings->disableSleepRecordCycle ? SECONDS_IN_DAY : configSettings->recordDuration;
-
-         } else if (switchPosition == AM_SWITCH_CUSTOM) {
-
-             /* Determine starting time and duration of next recording */
-
-             scheduleRecording(currentTime, timeOfNextRecording, durationOfNextRecording);
+             *durationOfNextRecording = UINT32_MAX;
 
          }
 
@@ -820,77 +827,90 @@ If the conditions above are met, or the switch is in the DEFAULT position, the d
 The recording is then started if the current time is greater or equal to the scheduled time of the recording, and the battery level is okay (if the check is enabled). The red LED that flashes whilst recording is enabled if the switch is in the DEFAULT position. If the switch is in the CUSTOM position the configuration settings are used to determine if the LED should be enabled.
 
 ```C
-        /* Make recording if okay */
+        /* Make the recording */
 
         AM_recordingState_t recordingState = RECORDING_OKAY;
 
-        if (okayToMakeRecording) {
+        if (*durationOfNextRecording > 0) {
 
-            AudioMoth_enableTemperature();
+            /* Measure battery voltage */
 
-            int32_t temperature = AudioMoth_getTemperature();
+            uint32_t supplyVoltage = AudioMoth_getSupplyVoltage();
 
-            AudioMoth_disableTemperature();
+            AM_extendedBatteryState_t extendedBatteryState = AudioMoth_getExtendedBatteryState(supplyVoltage);
 
-            if (!fileSystemEnabled) fileSystemEnabled = AudioMoth_enableFileSystem();
+            /* Check if low voltage check is enabled and that the voltage is okay */
 
-            if (fileSystemEnabled)  {
+            bool okayToMakeRecording = true;
 
-                recordingState = makeRecording(currentTime, *durationOfNextRecording, enableLED, extendedBatteryState, temperature);
+            if (configSettings->enableLowVoltageCutoff) {
 
-            } else {
+                AudioMoth_enableSupplyMonitor();
 
-                FLASH_LED(Both, LONG_LED_FLASH_DURATION);
+                AudioMoth_setSupplyMonitorThreshold(MINIMUM_SUPPLY_VOLTAGE);
 
-                recordingState = SDCARD_WRITE_ERROR;
+                okayToMakeRecording = AudioMoth_isSupplyAboveThreshold();
 
             }
 
-        } else if (enableLED) {
+            /* Make recording if okay */
 
-            FLASH_LED(Both, LONG_LED_FLASH_DURATION);
+            if (okayToMakeRecording) {
+
+                AudioMoth_enableTemperature();
+
+                int32_t temperature = AudioMoth_getTemperature();
+
+                AudioMoth_disableTemperature();
+
+                if (!fileSystemEnabled) fileSystemEnabled = AudioMoth_enableFileSystem();
+
+                if (fileSystemEnabled)  {
+
+                    recordingState = makeRecording(currentTime, *durationOfNextRecording, enableLED, extendedBatteryState, temperature);
+
+                } else {
+
+                    FLASH_LED(Both, LONG_LED_FLASH_DURATION);
+
+                    recordingState = SDCARD_WRITE_ERROR;
+
+                }
+
+            } else {
+
+                if (enableLED) FLASH_LED(Both, LONG_LED_FLASH_DURATION);
+
+                recordingState = SUPPLY_VOLTAGE_LOW;
+
+            }
+
+            /* Disable low voltage monitor if it was used */
+
+            if (configSettings->enableLowVoltageCutoff) AudioMoth_disableSupplyMonitor();
 
         }
-
-        /* Disable low voltage monitor if it was used */
-
-        if (configSettings->enableLowVoltageCutoff) AudioMoth_disableSupplyMonitor();
 ```
 
 The `makeRecording` function will block until the recording is complete. Normally this will mean that the recording has completed normally, but may be because the recording was cancelled by changing the switch position or because of an error writing to the microSD card. In either case, the time of the next recording is determined, depending on the current time and the switch position, either CUSTOM or DEFAULT.
 
 ```C
-        /* Schedule next recording */
+        /* Schedule next recording if recording did not end early due to the file size limit (otherwise restart immediately) */
 
-		if (switchPosition == AM_SWITCH_DEFAULT) {
+        if (switchPosition == AM_SWITCH_CUSTOM && recordingState != FILE_SIZE_LIMITED) {
 
-			if (recordingState == RECORDING_OKAY) {
+            scheduleRecording(currentTime + *durationOfNextRecording, timeOfNextRecording, durationOfNextRecording);
 
-			    /* Recording completed normally */
+        }
 
-			    if (!configSettings->disableSleepRecordCycle) {
+        /* Use longer power-down period if an error has occurred (otherwise restart immediately) */
 
-			        /* Set time of next recording after sleep period */
+        if (switchPosition == AM_SWITCH_DEFAULT && (recordingState == SDCARD_WRITE_ERROR || recordingState == SUPPLY_VOLTAGE_LOW)) {
 
-                    *timeOfNextRecording = currentTime + configSettings->recordDuration + configSettings->sleepDuration;
+            SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
 
-		        }
+        }
 
-			} else {
-
-			    /* Power down with default wait period before trying again */
-
-			    SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
-
-			}
-
-		} else {
-
-			/* Determine starting time and duration of next recording */
-
-			scheduleRecording(currentTime + *durationOfNextRecording, timeOfNextRecording, durationOfNextRecording);
-
-		}
 ```
 
 If it is not yet time to make a recording the green LED is flashed to indicate that the device is waiting to start one.
@@ -1166,11 +1186,13 @@ The number of DMA transfers to skip to allow the microphone to warm-up is calcul
 The number of samples to be collected and the size of the WAV file header, in terms of samples, are then calculated.
 
 ```C
-    /* Calculate recording parameters */
-
     uint32_t numberOfSamplesInHeader = sizeof(wavHeader) / NUMBER_OF_BYTES_IN_SAMPLE;
 
-    uint32_t numberOfSamples = effectiveSampleRate * recordDuration;
+    uint32_t maximumNumberOfSeconds = (MAXIMUM_WAV_FILE_SIZE - sizeof(wavHeader)) / NUMBER_OF_BYTES_IN_SAMPLE / effectiveSampleRate;
+
+    bool fileSizeLimited = (recordDuration > maximumNumberOfSeconds);
+
+    uint32_t numberOfSamples = effectiveSampleRate * (fileSizeLimited ? maximumNumberOfSeconds : recordDuration);
 ```
 
 The external SRAM and microphone are then enabled and the collection of microphone samples started at the set sample rate.
@@ -1361,7 +1383,7 @@ At this point all the data has been written to the microSD card but the file has
 
     setHeaderDetails(&wavHeader, effectiveSampleRate, samplesWritten - numberOfSamplesInHeader - totalNumberOfCompressedSamples);
 
-    setHeaderComment(&wavHeader, currentTime, configSettings->timezoneHours, configSettings->timezoneMinutes, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, configSettings->gain, extendedBatteryState, temperature, supplyVoltageLow, switchPositionChanged, configSettings->amplitudeThreshold, requestedFilterType, configSettings->lowerFilterFreq, configSettings->higherFilterFreq);
+    setHeaderComment(&wavHeader, currentTime, configSettings->timezoneHours, configSettings->timezoneMinutes, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, configSettings->gain, extendedBatteryState, temperature, switchPositionChanged, supplyVoltageLow, fileSizeLimited, configSettings->amplitudeThreshold, requestedFilterType, configSettings->lowerFilterFreq, configSettings->higherFilterFreq);
 
     /* Write the header */
 
@@ -1383,9 +1405,11 @@ Finally, the function returns with the correct state.
 ```C
     /* Return with state */
 
-    if (batteryVoltageLow) return BATTERY_CHECK;
-
     if (switchPositionChanged) return SWITCH_CHANGED;
+
+    if (supplyVoltageLow) return SUPPLY_VOLTAGE_LOW;
+
+    if (fileSizeLimited) return FILE_SIZE_LIMITED;
 
     return RECORDING_OKAY;
 ```
