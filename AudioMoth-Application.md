@@ -657,7 +657,7 @@ We also store the firmware version and description for later retrieval.
 ```C
 /* Firmware version and description */
 
-static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 4, 0};
+static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 4, 3};
 
 static uint8_t firmwareDescription[AM_FIRMWARE_DESCRIPTION_LENGTH] = "AudioMoth-Firmware-Basic";
 ```
@@ -903,9 +903,9 @@ The `makeRecording` function will block until the recording is complete. Normall
 
         }
 
-        /* Use longer power-down period if an error has occurred (otherwise restart immediately) */
+        /* Use longer power-down period if recording did not end normally or early due to the file size limit (otherwise restart immediately) */
 
-        if (switchPosition == AM_SWITCH_DEFAULT && (recordingState == SDCARD_WRITE_ERROR || recordingState == SUPPLY_VOLTAGE_LOW)) {
+        if (switchPosition == AM_SWITCH_DEFAULT && (recordingState == SUPPLY_VOLTAGE_LOW || recordingState == SWITCH_CHANGED || recordingState == SDCARD_WRITE_ERROR)) {
 
             SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
 
