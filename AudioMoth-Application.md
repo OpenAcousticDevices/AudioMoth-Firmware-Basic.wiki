@@ -4,12 +4,14 @@ The code starts by including standard headers along with the AudioMoth library h
 
 ```C
 #include <time.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
 
 #include "audioMoth.h"
+#include "audioConfig.h"
 #include "digitalFilter.h"
 ```
 
@@ -17,6 +19,8 @@ Next some useful time and type constants are defined.
 
 ```C
 /* Useful time constants */
+
+#define MILLISECONDS_IN_SECOND              1000
 
 #define SECONDS_IN_MINUTE                   60
 #define SECONDS_IN_HOUR                     (60 * SECONDS_IN_MINUTE)
@@ -27,6 +31,7 @@ Next some useful time and type constants are defined.
 #define BITS_PER_BYTE                       8
 #define UINT32_SIZE_IN_BITS                 32
 #define UINT32_SIZE_IN_BYTES                4
+#define UINT16_SIZE_IN_BYTES                2
 ```
 
 Followed by period definitions.
@@ -34,15 +39,15 @@ Followed by period definitions.
 ```C
 /* Sleep and LED constants */
 
-#define DEFAULT_WAIT_INTERVAL               1
-
-#define WAITING_LED_FLASH_INTERVAL          2
-#define WAITING_LED_FLASH_DURATION          10
-
 #define LOW_BATTERY_LED_FLASHES             10
 
 #define SHORT_LED_FLASH_DURATION            100
 #define LONG_LED_FLASH_DURATION             500
+
+#define WAITING_LED_FLASH_DURATION          10
+#define WAITING_LED_FLASH_INTERVAL          2000
+
+#define DEFAULT_WAIT_INTERVAL               1000
 ```
 
 To write microphones samples to the microSD card, whilst simultaneously receiving them from the microphone, an eight partition circular buffer is used. The first buffer of any recording is skipped to allow the DC filtering to reach equilibrium.
@@ -51,18 +56,17 @@ To write microphones samples to the microSD card, whilst simultaneously receivin
 /* SRAM buffer constants */
 
 #define NUMBER_OF_BUFFERS                   8
-#define EXTERNAL_SRAM_SIZE_IN_SAMPLES       (AM_EXTERNAL_SRAM_SIZE_IN_BYTES / 2)
+#define NUMBER_OF_BYTES_IN_SAMPLE           2
+#define EXTERNAL_SRAM_SIZE_IN_SAMPLES       (AM_EXTERNAL_SRAM_SIZE_IN_BYTES / NUMBER_OF_BYTES_IN_SAMPLE)
 #define NUMBER_OF_SAMPLES_IN_BUFFER         (EXTERNAL_SRAM_SIZE_IN_SAMPLES / NUMBER_OF_BUFFERS)
-#define NUMBER_OF_SAMPLES_IN_DMA_TRANSFER   1024
-#define NUMBER_OF_BUFFERS_TO_SKIP           1
 ```
 
-A constant defines how long to wait for the microphone to warm up.
+A constant defines the maximum size of the DMA transfer.
 
 ```C
-/* Microphone warm-up constant */
+/* DMA transfer constant */
 
-#define FRACTION_OF_SECOND_FOR_WARMUP       2
+#define MAXIMUM_SAMPLES_IN_DMA_TRANSFER     1024
 ```
 
 A constant defines the length of the buffer used for threshold recordings.
@@ -78,17 +82,19 @@ A number of other useful constants are defined dealing with the WAV header, the 
 ```C
 /* File size constants */
 
-#define MAXIMUM_WAV_FILE_SIZE              (UINT32_MAX - 1)
+#define MAXIMUM_FILE_NAME_LENGTH            32
+
+#define MAXIMUM_WAV_FILE_SIZE               (UINT32_MAX - 1)
 
 /* WAV header constant */
 
 #define PCM_FORMAT                          1
 #define RIFF_ID_LENGTH                      4
 #define LENGTH_OF_ARTIST                    32
-#define LENGTH_OF_COMMENT                   256
+#define LENGTH_OF_COMMENT                   384
 
 /* USB configuration constant */
- 
+
 #define MAX_START_STOP_PERIODS              5
 ```
 
@@ -110,6 +116,46 @@ The minimum operating voltage of the device is defined.
 /* Supply monitor constant */
 
 #define MINIMUM_SUPPLY_VOLTAGE              2800
+```
+
+A constant defines the length of the deployment ID.
+
+```C
+/* Deployment ID constant */
+
+#define DEPLOYMENT_ID_LENGTH                8
+```
+
+And a number of audio configuration and time correction settings are defined.
+
+```C
+/* Audio configuration constants */
+
+#define AUDIO_CONFIG_PULSE_INTERVAL         10
+
+#define AUDIO_CONFIG_TIME_CORRECTION        134
+
+#define AUDIO_CONFIG_TONE_TIMEOUT           250
+
+#define AUDIO_CONFIG_PACKETS_TIMEOUT        30000
+
+/* USB configuration constant */
+
+#define USB_CONFIG_TIME_CORRECTION          26
+
+/* EM4 wake constant */
+
+#define EM4_WAKEUP_PERIOD                   43
+
+/* Recording preparation constants */
+
+#define PREPARATION_PERIOD_INCREMENT        250
+
+#define INITIAL_PREPARATION_PERIOD          2000
+
+#define MINIMUM_PREPARATION_PERIOD          1000
+
+#define MAXIMUM_PREPARATION_PERIOD          30000
 ```
 
 A number of macros are defined to remove boiler plate code later in the application.
@@ -138,10 +184,14 @@ A number of macros are defined to remove boiler plate code later in the applicat
     } \
 }
 
-#define SAVE_SWITCH_POSITION_AND_POWER_DOWN(duration) { \
+#define SAVE_SWITCH_POSITION_AND_POWER_DOWN(milliseconds) { \
     *previousSwitchPosition = switchPosition; \
-    AudioMoth_powerDownAndWake(duration, true); \
+    AudioMoth_powerDownAndWakeMilliseconds(milliseconds); \
 }
+
+#define SERIAL_NUMBER                           "%08X%08X"
+
+#define FORMAT_SERIAL_NUMBER(src)               (unsigned int)*((uint32_t*)src + 1),  (unsigned int)*((uint32_t*)src) \
 
 #define ABS(a)                                  ((a) < (0) ? (-a) : (a))
 
@@ -150,17 +200,26 @@ A number of macros are defined to remove boiler plate code later in the applicat
 #define MAX(a, b)                               ((a) > (b) ? (a) : (b))
 
 #define ROUNDED_DIV(a, b)                       (((a) + (b/2)) / (b))
+
+#define ROUNDED_UP_DIV(a, b)                    (((a) + (b) - 1) / (b))
+
+#define ROUND_UP_TO_MULTIPLE(a, b)              (((a) + (b) - 1) & ~((b)-1))
 ```
 
-We use an enumeration to keep track of the recording state and the filter used.
+We use an enumeration to keep track of the recording state, the filter used and the battery indication required.
 
 ```C
 /* Recording state enumeration */
 
-typedef enum {RECORDING_OKAY, FILE_SIZE_LIMITED, SUPPLY_VOLTAGE_LOW, SWITCH_CHANGED, SDCARD_WRITE_ERROR} AM_recordingState_t;
+typedef enum {RECORDING_OKAY, FILE_SIZE_LIMITED, SUPPLY_VOLTAGE_LOW, SWITCH_CHANGED, MICROPHONE_CHANGED, SDCARD_WRITE_ERROR} AM_recordingState_t;
+
 /* Filter type enumeration */
 
 typedef enum {NO_FILTER, LOW_PASS_FILTER, BAND_PASS_FILTER, HIGH_PASS_FILTER} AM_filterType_t;
+
+/* Battery level display type */
+
+typedef enum {BATTERY_LEVEL, NIMH_LIPO_BATTERY_VOLTAGE} AM_batteryLevelDisplayType_t;
 ```
 
 The header of the WAV file is defined in a series of data structures, and a static default header is provided.
@@ -233,7 +292,7 @@ void setHeaderDetails(uint32_t sampleRate, uint32_t numberOfSamples) {
 
 }
 
-static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_t timezoneHours, int8_t timezoneMinutes, uint8_t *serialNumber, uint32_t gain, AM_extendedBatteryState_t extendedBatteryState, int32_t temperature, bool switchPositionChanged, bool supplyVoltageLow, bool fileSizeLimited, uint32_t amplitudeThreshold, AM_filterType_t filterType, uint32_t lowerFilterFreq, uint32_t higherFilterFreq) {
+static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_t timezoneHours, int8_t timezoneMinutes, uint8_t *serialNumber, uint8_t *deploymentID, uint8_t *defaultDeploymentID, uint32_t gain, AM_extendedBatteryState_t extendedBatteryState, int32_t temperature, bool externalMicrophone, AM_recordingState_t recordingState, uint32_t amplitudeThreshold, AM_filterType_t filterType, uint32_t lowerFilterFreq, uint32_t higherFilterFreq) {
 
     time_t rawtime = currentTime + timezoneHours * SECONDS_IN_HOUR + timezoneMinutes * SECONDS_IN_MINUTE;
 
@@ -243,7 +302,7 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
 
     char *artist = wavHeader->iart.artist;
 
-    sprintf(artist, "AudioMoth %08X%08X", (unsigned int)*((uint32_t*)serialNumber + 1), (unsigned int)*((uint32_t*)serialNumber));
+    sprintf(artist, "AudioMoth " SERIAL_NUMBER, FORMAT_SERIAL_NUMBER(serialNumber));
 
     /* Format comment field */
 
@@ -271,9 +330,25 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
 
     if (timezoneMinutes > 0) comment += sprintf(comment, ":%02d", timezoneMinutes);
 
+    if (memcmp(deploymentID, defaultDeploymentID, DEPLOYMENT_ID_LENGTH)) {
+
+        comment += sprintf(comment, ") during deployment " SERIAL_NUMBER " ", FORMAT_SERIAL_NUMBER(deploymentID));
+
+    } else {
+
+        comment += sprintf(comment, ") by %s ", artist);
+
+    }
+
+    if (externalMicrophone) {
+
+        comment += sprintf(comment, "using external microphone ");
+
+    }
+
     static char *gainSettings[5] = {"low", "low-medium", "medium", "medium-high", "high"};
 
-    comment +=  sprintf(comment, ") by %s at %s gain setting while battery state was ", artist, gainSettings[gain]);
+    comment += sprintf(comment, "at %s gain setting while battery state was ", gainSettings[gain]);
 
     if (extendedBatteryState == AM_EXT_BAT_LOW) {
 
@@ -317,19 +392,23 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
 
     }
 
-    if (supplyVoltageLow || switchPositionChanged || fileSizeLimited) {
+    if (recordingState != RECORDING_OKAY) {
 
         comment += sprintf(comment, " Recording cancelled before completion due to ");
 
-        if (switchPositionChanged) {
+        if (recordingState == MICROPHONE_CHANGED) {
+
+            comment += sprintf(comment, "microphone change.");
+
+        } else if (recordingState == SWITCH_CHANGED) {
 
             comment += sprintf(comment, "change of switch position.");
 
-        } else if (supplyVoltageLow) {
+        } else if (recordingState == SUPPLY_VOLTAGE_LOW) {
 
             comment += sprintf(comment, "low voltage.");
 
-        } else if (fileSizeLimited) {
+        } else if (recordingState == FILE_SIZE_LIMITED) {
 
             comment += sprintf(comment, "file size limit.");
 
@@ -375,6 +454,9 @@ typedef struct {
     uint16_t lowerFilterFreq;
     uint16_t higherFilterFreq;
     uint16_t amplitudeThreshold;
+    uint8_t requireAcousticConfiguration : 1;
+    AM_batteryLevelDisplayType_t batteryLevelDisplayType : 1;
+    uint8_t minimumAmplitudeThresholdDuration : 6;
 } configSettings_t;
 
 #pragma pack(pop)
@@ -399,7 +481,7 @@ static const configSettings_t defaultConfigSettings = {
         {.startMinutes = 480, .stopMinutes = 540}
     },
     .timezoneHours = 0,
-    .enableLowVoltageCutoff = 0,
+    .enableLowVoltageCutoff = 1,
     .disableBatteryLevelDisplay = 0,
     .timezoneMinutes = 0,
     .disableSleepRecordCycle = 0,
@@ -407,8 +489,27 @@ static const configSettings_t defaultConfigSettings = {
     .latestRecordingTime = 0,
     .lowerFilterFreq = 0,
     .higherFilterFreq = 0,
-    .amplitudeThreshold = 0
+    .amplitudeThreshold = 0,
+    .requireAcousticConfiguration = 0,
+    .batteryLevelDisplayType = BATTERY_LEVEL,
+    .minimumAmplitudeThresholdDuration = 0
 };
+```
+
+A data structure is used to store the configuration in flash.
+
+```C
+/* Persistent configuration data structure */
+
+#pragma pack(push, 1)
+
+typedef struct {
+    uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH];
+    uint8_t firmwareDescription[AM_FIRMWARE_DESCRIPTION_LENGTH];
+    configSettings_t configSettings;
+} persistentConfigSettings_t;
+
+#pragma pack(pop)
 ```
 
 A function is provided to write the configuration to the file system.
@@ -416,7 +517,7 @@ A function is provided to write the configuration to the file system.
 ```C
 /* Function to write configuration to file */
 
-static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *firmwareDescription, uint8_t *firmwareVersion, uint8_t *serialNumber) {
+static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *firmwareDescription, uint8_t *firmwareVersion, uint8_t *serialNumber, uint8_t *deploymentID, uint8_t *defaultDeploymentID) {
 
     uint16_t length;
 
@@ -424,9 +525,15 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     RETURN_BOOL_ON_ERROR(AudioMoth_openFile("CONFIG.TXT"));
 
-    length = sprintf(configBuffer, "\nDevice ID                       : %08X%08X\n", (unsigned int)*((uint32_t*)serialNumber + 1), (unsigned int)*((uint32_t*)serialNumber));
+    length = sprintf(configBuffer, "Device ID                       : " SERIAL_NUMBER "\n", FORMAT_SERIAL_NUMBER(serialNumber));
 
     length += sprintf(configBuffer + length, "Firmware                        : %s (%d.%d.%d)\n\n", firmwareDescription, firmwareVersion[0], firmwareVersion[1], firmwareVersion[2]);
+
+    if (memcmp(deploymentID, defaultDeploymentID, DEPLOYMENT_ID_LENGTH)) {
+
+        length += sprintf(configBuffer + length, "Deployment ID                   : " SERIAL_NUMBER "\n\n", FORMAT_SERIAL_NUMBER(deploymentID));
+
+    }
 
     length += sprintf(configBuffer + length, "Time zone                       : UTC");
 
@@ -560,13 +667,27 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     }
 
+    length += sprintf(configBuffer + length, "\nMinimum threshold duration (s)  : ");
+
+    if (configSettings->minimumAmplitudeThresholdDuration == 0) {
+
+        length += sprintf(configBuffer + length, "-");
+
+    } else {
+
+        length += sprintf(configBuffer + length, "%d", (unsigned int)configSettings->minimumAmplitudeThresholdDuration);
+
+    }
+
     RETURN_BOOL_ON_ERROR(AudioMoth_writeToFile(configBuffer, length));
 
-    length = sprintf(configBuffer, "\n\nEnable LED                      : %s\n", configSettings->enableLED ? "true" : "false");
+    length = sprintf(configBuffer, "\n\nEnable LED                      : %s\n", configSettings->enableLED ? "Yes" : "No");
 
-    length += sprintf(configBuffer + length, "Enable low-voltage cutoff       : %s\n", configSettings->enableLowVoltageCutoff ? "true" : "false");
+    length += sprintf(configBuffer + length, "Enable low-voltage cutoff       : %s\n", configSettings->enableLowVoltageCutoff ? "Yes" : "No");
 
-    length += sprintf(configBuffer + length, "Enable battery level indication : %s\n", configSettings->disableBatteryLevelDisplay ? "false" : "true");
+    length += sprintf(configBuffer + length, "Enable battery level indication : %s\n\n", configSettings->disableBatteryLevelDisplay ? "No" : configSettings->batteryLevelDisplayType == NIMH_LIPO_BATTERY_VOLTAGE ? "Yes (NiMH/LiPo voltage range)" : "Yes");
+
+    length += sprintf(configBuffer + length, "Always require acoustic chime   : %s\n", configSettings->requireAcousticConfiguration ? "Yes" : "No");
 
     RETURN_BOOL_ON_ERROR(AudioMoth_writeToFile(configBuffer, length));
 
@@ -588,7 +709,15 @@ static uint32_t *durationOfNextRecording = (uint32_t*)(AM_BACKUP_DOMAIN_START_AD
 
 static uint32_t *writtenConfigurationToFile = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 12);
 
-static configSettings_t *configSettings = (configSettings_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 16);
+static uint8_t *deploymentID = (uint8_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 16);
+
+static uint32_t *readyToMakeRecordings = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 24);
+
+static uint32_t *recordingErrorHasOccured = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 28);
+
+static uint32_t *recordingPreparationPeriod = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 32);
+
+static configSettings_t *configSettings = (configSettings_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 36);
 ```
 
 The requested filter type is stored.
@@ -597,6 +726,14 @@ The requested filter type is stored.
 /* Filter variables */
 
 static AM_filterType_t requestedFilterType;
+```
+
+The number of actual samples in each DMA transfer is stored.
+
+```C
+/* DMA transfer variable */
+
+static uint32_t numberOfSamplesInDMATransfer;
 ```
 
 The circular buffer uses a small number of variables to indicate which buffer is currently being written to, whether the recording has been cancelled due to changing the switch position, and the location of the partitions of the circular buffer. Note that a number of these are `volatile` as their values are changed inside an interrupt routine.
@@ -611,14 +748,12 @@ static volatile uint32_t writeBufferIndex;
 static int16_t* buffers[NUMBER_OF_BUFFERS];
 ```
 
-A number of variables are used to track the initial warm-up period of the microphone and to define the buffer used for threshold recordings.
+A variable is used to track when recordings should start processing DMA transfers and to track progress within the recording buffers.
 
 ```C
-/* Initial microphone warm-up period settings */
+/* Flag to start processing DMA transfers */
 
-static uint32_t dmaTransfersToSkip;
-
-static volatile uint32_t dmaTransfersProcessed;
+static volatile bool shouldProcessTransfers;
 
 /* Compression buffers */
 
@@ -627,10 +762,38 @@ static bool writeIndicator[NUMBER_OF_BUFFERS];
 static int16_t compressionBuffer[COMPRESSION_BUFFER_SIZE_IN_BYTES / NUMBER_OF_BYTES_IN_SAMPLE];
 ```
 
-A volatile global variable tracks the switch position.
+A number of variables are used to track acoustic setting of time.
+
+```C
+/* Audio configuration variables */
+
+static bool audioConfigStateLED;
+
+static bool audioConfigToggleLED;
+
+static uint32_t audioConfigPulseCounter;
+
+static bool acousticConfigurationPerformed;
+
+static uint32_t secondsOfAcousticSignalStart;
+
+static uint32_t millisecondsOfAcousticSignalStart;
+```
+
+A global array is used to store a default deployment ID.
+
+```C
+/* Deployment ID variable */
+
+static uint8_t defaultDeploymentID[DEPLOYMENT_ID_LENGTH];
+```
+
+Volatile global variables tracks whether the switch or microphone has changed.
 
 ```C
 /* Recording state */
+
+static volatile bool microphoneChanged;
 
 static volatile bool switchPositionChanged;
 ```
@@ -644,20 +807,12 @@ static int16_t primaryBuffer[NUMBER_OF_SAMPLES_IN_DMA_TRANSFER];
 static int16_t secondaryBuffer[NUMBER_OF_SAMPLES_IN_DMA_TRANSFER];
 ```
 
-The file name of the WAV recordings is the timestamp of the recording in local time. A global variable reserves space for this file name.
- 
-```C
-/* Current recording file name */
-
-static char fileName[32];
-```
-
 We also store the firmware version and description for later retrieval.
 
 ```C
 /* Firmware version and description */
 
-static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 4, 3};
+static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 5, 0};
 
 static uint8_t firmwareDescription[AM_FIRMWARE_DESCRIPTION_LENGTH] = "AudioMoth-Firmware-Basic";
 ```
@@ -671,7 +826,8 @@ static void flashLedToIndicateBatteryLife(void);
 
 static void scheduleRecording(uint32_t currentTime, uint32_t *timeOfNextRecording, uint32_t *durationOfNextRecording);
 
-static AM_recordingState_t makeRecording(uint32_t currentTime, uint32_t recordDuration, bool enableLED, AM_extendedBatteryState_t extendedBatteryState, int32_t temperature);
+static AM_recordingState_t makeRecording(uint32_t timeOfNextRecording, uint32_t recordDuration, bool enableLED, AM_extendedBatteryState_t extendedBatteryState, int32_t temperature, uint32_t *fileOpenTime, uint32_t *fileOpenMilliseconds);
+
 ```
 
 The backup domain is used to store the configuration when the processor is in energy mode 4. This area of SRAM consists of memory mapped 32-bit registers and we need to be careful to only write 32-bit values to these addresses as the STRB and STRH instructions corrupt the other bytes of these registers. Since we can't trust memcpy to do the right thing, we provide our own functions here. Note that copyFromBackupDomain isn't strictly required, but is provided for symmetry.
@@ -725,25 +881,33 @@ If this is the first time the device is powered up after a reset (typically when
 
         *timeOfNextRecording = 0;
 
-        *durationOfNextRecording = 0;
+        *durationOfNextRecording = UINT32_MAX;
 
         *writtenConfigurationToFile = false;
 
         *previousSwitchPosition = AM_SWITCH_NONE;
 
-        copyToBackupDomain((uint32_t*)configSettings, (uint8_t*)&defaultConfigSettings, sizeof(configSettings_t));
-```
+        *readyToMakeRecordings = false;
 
-If the switch has been changed since the last power up, and is now in the USB position, then the LED are flashed to indicate the battery state.
+        *recordingErrorHasOccured = false;
 
-```C
-    } else {
+        *recordingPreparationPeriod = INITIAL_PREPARATION_PERIOD;
 
-        /* Indicate battery state is not initial power up and switch has been moved into USB */
+        /* Copy default deployment ID */
 
-        if (switchPosition != *previousSwitchPosition && switchPosition == AM_SWITCH_USB) {
+        copyToBackupDomain((uint32_t*)deploymentID, (uint8_t*)defaultDeploymentID, DEPLOYMENT_ID_LENGTH);
 
-            flashLedToIndicateBatteryLife();
+        /* Check the persistent configuration */
+
+        persistentConfigSettings_t *persistentConfigSettings = (persistentConfigSettings_t*)AM_FLASH_USER_DATA_ADDRESS;
+
+        if (memcmp(persistentConfigSettings->firmwareVersion, firmwareVersion, AM_FIRMWARE_VERSION_LENGTH) == 0 && memcmp(persistentConfigSettings->firmwareDescription, firmwareDescription, AM_FIRMWARE_DESCRIPTION_LENGTH) == 0) {
+
+            copyToBackupDomain((uint32_t*)configSettings, (uint8_t*)&persistentConfigSettings->configSettings, sizeof(configSettings_t));
+
+        } else {
+
+            copyToBackupDomain((uint32_t*)configSettings, (uint8_t*)&defaultConfigSettings, sizeof(configSettings_t));
 
         }
 
@@ -757,6 +921,12 @@ The behaviour of the device now depends on the switch position. If the switch is
 
     if (switchPosition == AM_SWITCH_USB) {
 
+        if (configSettings->disableBatteryLevelDisplay == false && (*previousSwitchPosition == AM_SWITCH_DEFAULT || *previousSwitchPosition == AM_SWITCH_CUSTOM)) {
+
+            flashLedToIndicateBatteryLife();
+
+        }
+
         AudioMoth_handleUSB();
 
         SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
@@ -764,12 +934,175 @@ The behaviour of the device now depends on the switch position. If the switch is
     }
 ```
 
-If the switch is in the CUSTOM position and either the time has not been set or there are no active start and stop periods, then the device should flash both LED to warn the user, and power down the device, setting the real time counter to wake up again after a few seconds.
+The time is then read.
 
 ```C
-    /* Handle the case that the switch is in CUSTOM position but the time has not been set or there are no active recording periods */
+    /* Read the time */
 
-    if (switchPosition == AM_SWITCH_CUSTOM && (AudioMoth_hasTimeBeenSet() == false || configSettings->activeStartStopPeriods == 0)) {
+    uint32_t currentTime;
+
+    uint32_t currentMilliseconds;
+
+    AudioMoth_getTime(&currentTime, &currentMilliseconds);
+```
+
+The code then checks if the switch has been changed since the last wake up and prepares to make a recording if appropriate.
+
+```C
+    if (switchPosition != *previousSwitchPosition) {
+
+         /* Check there are active recording periods if the switch is in CUSTOM position */
+
+         *readyToMakeRecordings = switchPosition == AM_SWITCH_DEFAULT || (switchPosition == AM_SWITCH_CUSTOM && configSettings->activeStartStopPeriods > 0);
+
+         /* Check if acoustic configuration is required */
+
+         if (*readyToMakeRecordings) {
+
+             bool shouldPerformAcousticConfiguration = switchPosition == AM_SWITCH_CUSTOM && (AudioMoth_hasTimeBeenSet() == false || configSettings->requireAcousticConfiguration);
+
+             bool listenForAcousticTone = shouldPerformAcousticConfiguration == false && switchPosition == AM_SWITCH_CUSTOM;
+
+             if (listenForAcousticTone) {
+
+                 AudioConfig_enableAudioConfiguration();
+
+                 shouldPerformAcousticConfiguration = AudioConfig_listenForAudioConfigurationTone(AUDIO_CONFIG_TONE_TIMEOUT);
+
+             }
+
+             if (shouldPerformAcousticConfiguration) {
+
+                 AudioMoth_setRedLED(true);
+                 AudioMoth_setGreenLED(false);
+
+                 audioConfigPulseCounter = 0;
+
+                 audioConfigStateLED = false;
+
+                 audioConfigToggleLED = false;
+
+                 acousticConfigurationPerformed = false;
+
+                 if (listenForAcousticTone == false) {
+
+                     AudioConfig_enableAudioConfiguration();
+
+                 }
+
+                 bool timedOut = AudioConfig_listenForAudioConfigurationPackets(listenForAcousticTone, AUDIO_CONFIG_PACKETS_TIMEOUT);
+
+                 AudioConfig_disableAudioConfiguration();
+
+                 if (acousticConfigurationPerformed) {
+
+                     /* Ready to make a recording */
+
+                     *readyToMakeRecordings = true;
+
+                     /* Indicate success with LED flashes */
+
+                     AudioMoth_setRedLED(false);
+                     AudioMoth_setGreenLED(true);
+
+                     AudioMoth_delay(1000);
+                     AudioMoth_delay(1000);
+
+                     AudioMoth_setGreenLED(false);
+
+                     AudioMoth_delay(500);
+
+                 } else if (listenForAcousticTone && timedOut) {
+
+                     /* Ready to make a recording */
+
+                     *readyToMakeRecordings = true;
+
+                     /* Turn off LED */
+
+                     AudioMoth_setBothLED(false);
+
+                 } else {
+
+                     /* Not ready to make a recording */
+
+                     *readyToMakeRecordings = false;
+
+                     /* Turn off LED */
+
+                     AudioMoth_setBothLED(false);
+
+                     /* Power down */
+
+                     SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
+
+                 }
+
+             } else if (listenForAcousticTone) {
+
+                 AudioConfig_disableAudioConfiguration();
+
+             }
+
+         }
+
+         /* Calculate time of next recording if ready to make a recording */
+
+         if (*readyToMakeRecordings) {
+
+             /* Reset the error flag */
+
+             *recordingErrorHasOccured = false;
+
+             /* Reset the recording preparation period to default */
+
+             *recordingPreparationPeriod = INITIAL_PREPARATION_PERIOD;
+
+             /* Reset persistent configuration write flag */
+
+             *writtenConfigurationToFile = false;
+
+             /* Try to write configuration to file */
+
+             if (!fileSystemEnabled) fileSystemEnabled = AudioMoth_enableFileSystem();
+
+             if (fileSystemEnabled) writtenConfigurationToFileInThisSession = writeConfigurationToFile(configSettings, firmwareDescription, firmwareVersion, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, deploymentID, defaultDeploymentID);
+
+             /* Update the time and calculate earliest schedule start time */
+
+             AudioMoth_getTime(&currentTime, &currentMilliseconds);
+
+             uint32_t scheduleTime = currentTime + ROUNDED_UP_DIV(currentMilliseconds + *recordingPreparationPeriod, MILLISECONDS_IN_SECOND);
+
+             /* Schedule the next recording */
+
+             if (switchPosition == AM_SWITCH_CUSTOM) {
+
+                 scheduleRecording(scheduleTime, timeOfNextRecording, durationOfNextRecording);
+
+             }
+
+             /* Set parameters to start recording now */
+
+             if (switchPosition == AM_SWITCH_DEFAULT) {
+
+                 *timeOfNextRecording = scheduleTime;
+
+                 *durationOfNextRecording = UINT32_MAX;
+
+             }
+
+        }
+
+    }
+```
+
+If the device is not ready to make a recording it will flash a warning and then power down.
+
+```C
+    /* Flash warning if not ready to make recording */
+
+    if (*readyToMakeRecordings == false) {
 
         FLASH_LED(Both, SHORT_LED_FLASH_DURATION)
 
@@ -778,169 +1111,182 @@ If the switch is in the CUSTOM position and either the time has not been set or 
     }
 ```
 
-If the conditions above are met, or the switch is in the DEFAULT position, the device checks to see if it should start a new recording. If the switch is in the DEFAULT position, and has changed since the last wake-up, a recording is scheduled immediately. If the switch is in the CUSTOM position, and has changed since the last wake-up, the `scheduleRecording` function is used to determine when the recording should take place.
+Otherwise it prepares to make a recording.
 
 ```C
-    /* Calculate time of next recording if switch has changed position */
+    /* Make recording if appropriate */
 
-    uint32_t currentTime;
+    bool enableLED = (switchPosition == AM_SWITCH_DEFAULT) || configSettings->enableLED;
 
-    bool fileSystemEnabled = false;
+    int64_t timeUntilPreparationStart = (int64_t)*timeOfNextRecording * MILLISECONDS_IN_SECOND - (int64_t)*recordingPreparationPeriod - (int64_t)currentTime * MILLISECONDS_IN_SECOND - (int64_t)currentMilliseconds;
 
-    bool writtenConfigurationToFileInThisSession = false;
+    if (timeUntilPreparationStart <= 0) {
 
-    AudioMoth_getTime(&currentTime, NULL);
+        /* Write configuration if not already done so */
 
-    if (switchPosition != *previousSwitchPosition) {
+        if (writtenConfigurationToFileInThisSession == false && *writtenConfigurationToFile == false) {
 
-         /* Reset persistent configuration write flag */
+            if (!fileSystemEnabled) fileSystemEnabled = AudioMoth_enableFileSystem();
 
-         *writtenConfigurationToFile = false;
+            if (fileSystemEnabled) {
 
-         /* Try to write configuration to file */
+                *writtenConfigurationToFile = writeConfigurationToFile(configSettings, firmwareDescription, firmwareVersion, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, deploymentID, defaultDeploymentID);
 
-         if (!fileSystemEnabled) fileSystemEnabled = AudioMoth_enableFileSystem();
+            }
 
-         if (fileSystemEnabled) writtenConfigurationToFileInThisSession = writeConfigurationToFile(configSettings, firmwareDescription, firmwareVersion, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS);
+        }
 
-         /* Schedule the next recording */
-
-         if (switchPosition == AM_SWITCH_CUSTOM) {
-
-             scheduleRecording(currentTime, timeOfNextRecording, durationOfNextRecording);
-
-         }
-
-         /* Set parameters to start recording now */
-
-         if (switchPosition == AM_SWITCH_DEFAULT) {
-
-             *timeOfNextRecording = currentTime;
-
-             *durationOfNextRecording = UINT32_MAX;
-
-         }
-
-    }
-```
-
-The recording is then started if the current time is greater or equal to the scheduled time of the recording, and the battery level is okay (if the check is enabled). The red LED that flashes whilst recording is enabled if the switch is in the DEFAULT position. If the switch is in the CUSTOM position the configuration settings are used to determine if the LED should be enabled.
-
-```C
         /* Make the recording */
+
+        uint32_t fileOpenTime;
+
+        uint32_t fileOpenMilliseconds;
 
         AM_recordingState_t recordingState = RECORDING_OKAY;
 
-        if (*durationOfNextRecording > 0) {
+        /* Measure battery voltage */
 
-            /* Measure battery voltage */
+        uint32_t supplyVoltage = AudioMoth_getSupplyVoltage();
 
-            uint32_t supplyVoltage = AudioMoth_getSupplyVoltage();
+        AM_extendedBatteryState_t extendedBatteryState = AudioMoth_getExtendedBatteryState(supplyVoltage);
 
-            AM_extendedBatteryState_t extendedBatteryState = AudioMoth_getExtendedBatteryState(supplyVoltage);
+        /* Check if low voltage check is enabled and that the voltage is okay */
 
-            /* Check if low voltage check is enabled and that the voltage is okay */
+        bool okayToMakeRecording = true;
 
-            bool okayToMakeRecording = true;
+        if (configSettings->enableLowVoltageCutoff) {
 
-            if (configSettings->enableLowVoltageCutoff) {
+            AudioMoth_enableSupplyMonitor();
 
-                AudioMoth_enableSupplyMonitor();
+            AudioMoth_setSupplyMonitorThreshold(MINIMUM_SUPPLY_VOLTAGE);
 
-                AudioMoth_setSupplyMonitorThreshold(MINIMUM_SUPPLY_VOLTAGE);
+            okayToMakeRecording = AudioMoth_isSupplyAboveThreshold();
 
-                okayToMakeRecording = AudioMoth_isSupplyAboveThreshold();
+        }
+```
 
-            }
+If all is still okay a recording is attempted.
 
-            /* Make recording if okay */
+```C
+        /* Make recording if okay */
 
-            if (okayToMakeRecording) {
+        if (okayToMakeRecording) {
 
-                AudioMoth_enableTemperature();
+            AudioMoth_enableTemperature();
 
-                int32_t temperature = AudioMoth_getTemperature();
+            int32_t temperature = AudioMoth_getTemperature();
 
-                AudioMoth_disableTemperature();
+            AudioMoth_disableTemperature();
 
-                if (!fileSystemEnabled) fileSystemEnabled = AudioMoth_enableFileSystem();
+            if (!fileSystemEnabled) fileSystemEnabled = AudioMoth_enableFileSystem();
 
-                if (fileSystemEnabled)  {
+            if (fileSystemEnabled)  {
 
-                    recordingState = makeRecording(currentTime, *durationOfNextRecording, enableLED, extendedBatteryState, temperature);
-
-                } else {
-
-                    FLASH_LED(Both, LONG_LED_FLASH_DURATION);
-
-                    recordingState = SDCARD_WRITE_ERROR;
-
-                }
+                recordingState = makeRecording(*timeOfNextRecording, *durationOfNextRecording, enableLED, extendedBatteryState, temperature, &fileOpenTime, &fileOpenMilliseconds);
 
             } else {
 
-                if (enableLED) FLASH_LED(Both, LONG_LED_FLASH_DURATION);
+                FLASH_LED(Both, LONG_LED_FLASH_DURATION);
 
-                recordingState = SUPPLY_VOLTAGE_LOW;
+                recordingState = SDCARD_WRITE_ERROR;
 
             }
 
-            /* Disable low voltage monitor if it was used */
+        } else {
 
-            if (configSettings->enableLowVoltageCutoff) AudioMoth_disableSupplyMonitor();
+            if (enableLED) FLASH_LED(Both, LONG_LED_FLASH_DURATION);
+
+            recordingState = SUPPLY_VOLTAGE_LOW;
 
         }
 ```
 
-The `makeRecording` function will block until the recording is complete. Normally this will mean that the recording has completed normally, but may be because the recording was cancelled by changing the switch position or because of an error writing to the microSD card. In either case, the time of the next recording is determined, depending on the current time and the switch position, either CUSTOM or DEFAULT.
+On completion of the recording the next recording is scheduled.
 
 ```C
-        /* Schedule next recording if recording did not end early due to the file size limit (otherwise restart immediately) */
+        /* Disable low voltage monitor if it was used */
 
-        if (switchPosition == AM_SWITCH_CUSTOM && recordingState != FILE_SIZE_LIMITED) {
+        if (configSettings->enableLowVoltageCutoff) AudioMoth_disableSupplyMonitor();
 
-            scheduleRecording(currentTime + *durationOfNextRecording, timeOfNextRecording, durationOfNextRecording);
+        /* Enable the error warning flashes */
+
+        if (switchPosition == AM_SWITCH_CUSTOM && (recordingState == SDCARD_WRITE_ERROR || recordingState == SUPPLY_VOLTAGE_LOW)) {
+
+            *recordingErrorHasOccured = true;
 
         }
 
-        /* Use longer power-down period if recording did not end normally or early due to the file size limit (otherwise restart immediately) */
+        /* Update the preparation period */
 
-        if (switchPosition == AM_SWITCH_DEFAULT && (recordingState == SUPPLY_VOLTAGE_LOW || recordingState == SWITCH_CHANGED || recordingState == SDCARD_WRITE_ERROR)) {
+        if (recordingState != SDCARD_WRITE_ERROR) {
 
-            SAVE_SWITCH_POSITION_AND_POWER_DOWN(DEFAULT_WAIT_INTERVAL);
+            int64_t measuredPreparationPeriod = (int64_t)fileOpenTime * MILLISECONDS_IN_SECOND + (int64_t)fileOpenMilliseconds - (int64_t)currentTime * MILLISECONDS_IN_SECOND - (int64_t)currentMilliseconds;
+
+            *recordingPreparationPeriod = MIN(MAXIMUM_PREPARATION_PERIOD, MAX(MINIMUM_PREPARATION_PERIOD, measuredPreparationPeriod + PREPARATION_PERIOD_INCREMENT));
 
         }
 
-```
+        /* Update the time and calculate earliest schedule start time */
 
-If it is not yet time to make a recording the green LED is flashed to indicate that the device is waiting to start one.
+        AudioMoth_getTime(&currentTime, &currentMilliseconds);
 
-```C
-    } else if (enableLED) {
+        uint32_t scheduleTime = currentTime + ROUNDED_UP_DIV(currentMilliseconds + *recordingPreparationPeriod, MILLISECONDS_IN_SECOND);
+
+        /* Schedule the next recording */
+
+        if (switchPosition == AM_SWITCH_CUSTOM) {
+
+            if (recordingState == RECORDING_OKAY || recordingState == SUPPLY_VOLTAGE_LOW || recordingState == SDCARD_WRITE_ERROR) {
+
+                /* Schedule as if the recording has ended correctly */
+
+                scheduleTime = MAX(scheduleTime, *timeOfNextRecording + *durationOfNextRecording);
+
+            }
+
+            scheduleRecording(scheduleTime, timeOfNextRecording, durationOfNextRecording);
+
+        }
+
+        /* Set parameters to start recording now */
+
+        if (switchPosition == AM_SWITCH_DEFAULT) {
+
+            *timeOfNextRecording = scheduleTime;
+
+            *durationOfNextRecording = UINT32_MAX;
+
+        }
+
+        /* Calculate the time until recording preparation should start */
+
+        timeUntilPreparationStart = (int64_t)*timeOfNextRecording * MILLISECONDS_IN_SECOND - (int64_t)*recordingPreparationPeriod - (int64_t)currentTime * MILLISECONDS_IN_SECOND - (int64_t)currentMilliseconds;
+
+    } else if (enableLED && switchPosition == AM_SWITCH_CUSTOM && timeUntilPreparationStart > MILLISECONDS_IN_SECOND) {
 
         /* Flash LED to indicate waiting */
 
-        FLASH_LED(Green, WAITING_LED_FLASH_DURATION);
+        if (*recordingErrorHasOccured) {
+
+            FLASH_LED(Both, WAITING_LED_FLASH_DURATION);
+
+        } else {
+
+            FLASH_LED(Green, WAITING_LED_FLASH_DURATION);
+
+        }
 
     }
 ```
 
-Finally, the device determines how long it should power down for whilst waiting for the next recording. 
+Finally, the time until the next recording is calculated and the device powered down for an appropriate period.
 
 ```C
     /* Determine how long to power down */
 
-    uint32_t secondsToSleep = 0;
+    uint32_t millisecondsToPowerDown = MAX(0, MIN(timeUntilPreparationStart - EM4_WAKEUP_PERIOD, WAITING_LED_FLASH_INTERVAL));
 
-    if (*timeOfNextRecording > currentTime) {
-
-        secondsToSleep = MIN(*timeOfNextRecording - currentTime, WAITING_LED_FLASH_INTERVAL);
-
-    }
-
-    /* Power down */
-
-    SAVE_SWITCH_POSITION_AND_POWER_DOWN(secondsToSleep);
+    SAVE_SWITCH_POSITION_AND_POWER_DOWN(millisecondsToPowerDown);
 
 }
 ```
@@ -959,7 +1305,7 @@ inline void AudioMoth_timezoneRequested(int8_t *timezoneHours, int8_t *timezoneM
 }
 ```
 
-The application code must also provide interrupt handling routines. The simplest of these is the switch change handler which simply sets the `recordingCancelled` flag.
+The application code must also provide interrupt handling routines.
 
 ```C
 /* AudioMoth handlers */
@@ -968,16 +1314,18 @@ inline void AudioMoth_handleSwitchInterrupt() {
 
     switchPositionChanged = true;
 
+    AudioConfig_cancelAudioConfiguration();
+
+}
+
+inline void AudioMoth_handleMicrophoneChangeInterrupt() {
+
+    microphoneChanged = true;
+
 }
 ```
 
-The application uses direct memory transfer and thus the microphone interrupt routine is left empty since it is not used.
-
-```C
-inline void AudioMoth_handleMicrophoneInterrupt(int16_t sample) { }
-```
-
-The direct memory access interrupt copies the microphone samples out of the DMA buffers and into the circular buffer after applying a DC filter. In this application oversampling is done in software. Thus to record at 48kHz the device samples at 384kHz and `sampleRateDivider` is set to 8. The addition of raw microphone samples and the DC filtering is performed by the `filter` function called here.
+The direct memory access interrupt copies the microphone samples out of the DMA buffers and applies the required digital filter. In this application oversampling is done in software. Thus to record at 48kHz the device samples at 384kHz and `sampleRateDivider` is set to 8.
 
 ```C
 inline void AudioMoth_handleDirectMemoryAccessInterrupt(bool isPrimaryBuffer, int16_t **nextBuffer) {
@@ -988,13 +1336,13 @@ inline void AudioMoth_handleDirectMemoryAccessInterrupt(bool isPrimaryBuffer, in
 
     /* Update the current buffer index and write buffer */
 
-    bool thresholdExceeded = DigitalFilter_filter(source, buffers[writeBuffer] + writeBufferIndex, configSettings->sampleRateDivider, NUMBER_OF_SAMPLES_IN_DMA_TRANSFER, configSettings->amplitudeThreshold);
+    bool thresholdExceeded = DigitalFilter_filter(source, buffers[writeBuffer] + writeBufferIndex, configSettings->sampleRateDivider, numberOfSamplesInDMATransfer, configSettings->amplitudeThreshold);
 
-    if (dmaTransfersProcessed > dmaTransfersToSkip) {
+    if (shouldProcessTransfers) {
 
         writeIndicator[writeBuffer] |= thresholdExceeded;
 
-        writeBufferIndex += NUMBER_OF_SAMPLES_IN_DMA_TRANSFER / configSettings->sampleRateDivider;
+        writeBufferIndex += numberOfSamplesInDMATransfer / configSettings->sampleRateDivider;
 
         if (writeBufferIndex == NUMBER_OF_SAMPLES_IN_BUFFER) {
 
@@ -1007,8 +1355,6 @@ inline void AudioMoth_handleDirectMemoryAccessInterrupt(bool isPrimaryBuffer, in
         }
 
     }
-
-    dmaTransfersProcessed += 1;
 
 }
 ```
@@ -1072,17 +1418,41 @@ The application packet sent to the device contains the configuration data struct
 ```C
 inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t* receiveBuffer, uint8_t *transmitBuffer, uint32_t size) {
 
-    /* Copy the USB packet contents to the back-up register data structure location */
+    /* Copy persistent configuration settings to flash */
 
-    copyToBackupDomain((uint32_t*)configSettings,  receiveBuffer + 1, sizeof(configSettings_t));
+    static persistentConfigSettings_t persistentConfigSettings __attribute__ ((aligned(UINT32_SIZE_IN_BYTES)));
 
-    /* Copy the back-up register data structure to the USB packet */
+    memcpy(&persistentConfigSettings.firmwareVersion, &firmwareVersion, AM_FIRMWARE_VERSION_LENGTH);
 
-    opyFromBackupDomain(transmitBuffer + 1, (uint32_t*)configSettings, sizeof(configSettings_t));
+    memcpy(&persistentConfigSettings.firmwareDescription, &firmwareDescription, AM_FIRMWARE_DESCRIPTION_LENGTH);
 
-    /* Set the time */
+    memcpy(&persistentConfigSettings.configSettings, receiveBuffer + 1,  sizeof(configSettings_t));
 
-    AudioMoth_setTime(configSettings->time);
+    uint32_t numberOfBytes = ROUND_UP_TO_MULTIPLE(sizeof(persistentConfigSettings_t), UINT32_SIZE_IN_BYTES);
+
+    bool success = AudioMoth_writeToFlashUserDataPage((uint8_t*)&persistentConfigSettings, numberOfBytes);
+
+    if (success) {
+
+        /* Copy the USB packet contents to the back-up register data structure location */
+
+        copyToBackupDomain((uint32_t*)configSettings,  receiveBuffer + 1, sizeof(configSettings_t));
+
+        /* Copy the back-up register data structure to the USB packet */
+
+        copyFromBackupDomain(transmitBuffer + 1, (uint32_t*)configSettings, sizeof(configSettings_t));
+
+        /* Set the time */
+
+        AudioMoth_setTime(configSettings->time, USB_CONFIG_TIME_CORRECTION);
+
+    } else {
+
+        /* Return blank configuration as error indicator */
+
+        memset(transmitBuffer + 1, 0, sizeof(configSettings_t));
+
+    }
 
 }
 ```
