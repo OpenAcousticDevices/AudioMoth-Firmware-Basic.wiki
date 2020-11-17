@@ -1413,7 +1413,7 @@ inline void AudioMoth_usbApplicationPacketRequested(uint32_t messageType, uint8_
 }
 ```
 
-The application packet sent to the device contains the configuration data structure. This is simply copied to the persistent areas of internal SRAM. This data structure includes the time, and the library function `AudioMoth_setTime` is used to set the device time.
+The application packet sent to the device contains the configuration data structure. This is simply copied to the persistent areas of internal SRAM and to the persistent flash. This data structure includes the time, and the library function `AudioMoth_setTime` is used to set the device time.
 
 ```C
 inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t* receiveBuffer, uint8_t *transmitBuffer, uint32_t size) {
@@ -1457,9 +1457,105 @@ inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t
 }
 ```
 
-A function is used to encode the number of segments that are not written to the SD card when threshold recordings are made.
+The code must also handle acoustic setting of the time and deployment ID. This is done by two handlers that are called from the ```audioConfig``` code.
 
 ```C
+/* Audio configuration handlers */
+
+void AudioConfig_handleAudioConfigurationEvent(AC_audioConfigurationEvent_t event) {
+
+    if (event == AC_EVENT_PULSE) {
+
+        audioConfigPulseCounter = (audioConfigPulseCounter + 1) % AUDIO_CONFIG_PULSE_INTERVAL;
+
+    } else if (event == AC_EVENT_START) {
+
+        audioConfigStateLED = true;
+
+        audioConfigToggleLED = true;
+
+        AudioMoth_getTime(&secondsOfAcousticSignalStart, &millisecondsOfAcousticSignalStart);
+
+    } else if (event == AC_EVENT_BYTE) {
+
+        audioConfigToggleLED = !audioConfigToggleLED;
+
+    } else if (event == AC_EVENT_BIT_ERROR || event == AC_EVENT_CRC_ERROR) {
+
+        audioConfigStateLED = false;
+
+    }
+
+    AudioMoth_setGreenLED((audioConfigStateLED && audioConfigToggleLED) || (!audioConfigStateLED && !audioConfigPulseCounter));
+
+}
+
+void AudioConfig_handleAudioConfigurationPacket(uint8_t *receiveBuffer, uint32_t size) {
+
+    bool isTimePacket = size == (UINT32_SIZE_IN_BYTES + UINT16_SIZE_IN_BYTES);
+
+    bool isDeploymentPacket = size  == (UINT32_SIZE_IN_BYTES + UINT16_SIZE_IN_BYTES + DEPLOYMENT_ID_LENGTH);
+
+    if (isTimePacket || isDeploymentPacket) {
+
+        /* Copy time from the packet */
+
+        uint32_t time;
+
+        memcpy(&time, receiveBuffer, UINT32_SIZE_IN_BYTES);
+
+        /* Calculate the time correction */
+
+        uint32_t secondsOfAcousticSignalEnd;
+
+        uint32_t millisecondsOfAcousticSignalEnd;
+
+        AudioMoth_getTime(&secondsOfAcousticSignalEnd, &millisecondsOfAcousticSignalEnd);
+
+        uint32_t millisecondTimeOffset = (secondsOfAcousticSignalEnd - secondsOfAcousticSignalStart) * MILLISECONDS_IN_SECOND + millisecondsOfAcousticSignalEnd - millisecondsOfAcousticSignalStart + AUDIO_CONFIG_TIME_CORRECTION;
+
+        /* Set the time */
+
+        AudioMoth_setTime(time + millisecondTimeOffset / MILLISECONDS_IN_SECOND, millisecondTimeOffset % MILLISECONDS_IN_SECOND);
+
+        /* Set deployment */
+
+        if (isDeploymentPacket) {
+
+            copyToBackupDomain((uint32_t*)deploymentID, receiveBuffer + UINT32_SIZE_IN_BYTES + UINT16_SIZE_IN_BYTES, DEPLOYMENT_ID_LENGTH);
+
+        }
+
+        /* Indicate success */
+
+        AudioConfig_cancelAudioConfiguration();
+
+        acousticConfigurationPerformed = true;
+
+    }
+
+    /* Reset receive state */
+
+    audioConfigStateLED = false;
+
+}
+```
+
+Two functions are used to clear and encode the number of segments that are not written to the SD card when threshold recordings are made.
+
+```C
+/* Clear and encode the compression buffer */
+
+static void clearCompressionBuffer() {
+
+    for (uint32_t i = 0; i < COMPRESSION_BUFFER_SIZE_IN_BYTES / NUMBER_OF_BYTES_IN_SAMPLE; i += 1) {
+
+        compressionBuffer[i] = 0;
+
+    }
+
+}
+
 /* Encode the compression buffer */
 
 static void encodeCompressionBuffer(uint32_t numberOfCompressedBuffers) {
@@ -1479,6 +1575,27 @@ static void encodeCompressionBuffer(uint32_t numberOfCompressedBuffers) {
     }
 
 }
+
+We have a small utility function to generate filenames.
+
+```C
+/* Generate filename from time */
+
+static void generateFilename(char *fileName, uint32_t timestamp) {
+
+    time_t rawtime = timestamp + configSettings->timezoneHours * SECONDS_IN_HOUR + configSettings->timezoneMinutes * SECONDS_IN_MINUTE;
+
+    struct tm *time = gmtime(&rawtime);
+
+    uint32_t length = sprintf(fileName, "%04d%02d%02d_%02d%02d%02d", 1900 + time->tm_year, time->tm_mon + 1, time->tm_mday, time->tm_hour, time->tm_min, time->tm_sec);
+
+    char *extension = configSettings->amplitudeThreshold > 0 ? "T.WAV" : ".WAV";
+
+    strcpy(fileName + length, extension);
+
+}
+```
+
 ```
 The `makeRecording` function initiates the collection of samples from the microphone and write the resulting WAV file to the microSD card. It starts by initialising the necessary buffers and flags.
 
@@ -1493,11 +1610,9 @@ static AM_recordingState_t makeRecording(uint32_t currentTime, uint32_t recordDu
 
     writeBufferIndex = 0;
 
-    recordingCancelled = false;
-
     buffers[0] = (int16_t*)AM_EXTERNAL_SRAM_START_ADDRESS;
 
-    for (int i = 1; i < NUMBER_OF_BUFFERS; i += 1) {
+    for (uint32_t i = 1; i < NUMBER_OF_BUFFERS; i += 1) {
         buffers[i] = buffers[i - 1] + NUMBER_OF_SAMPLES_IN_BUFFER;
     }
 ```
@@ -1547,15 +1662,104 @@ It then designs the appropriate filters.
 The number of DMA transfers to skip to allow the microphone to warm-up is calculated.
 
 ```C
-    /* Set up the DMA transfers to skip */
+    /* Calculate the number of samples in each DMA transfer (while ensuring that number of samples written to the SRAM buffer on each DMA transfer is a power of two so each SRAM buffer is filled after an integer number of DMA transfers) */
 
-    dmaTransfersProcessed = 0;
+    numberOfSamplesInDMATransfer = MAXIMUM_SAMPLES_IN_DMA_TRANSFER / configSettings->sampleRateDivider;
 
-    dmaTransfersToSkip = configSettings->sampleRate / FRACTION_OF_SECOND_FOR_WARMUP / NUMBER_OF_SAMPLES_IN_DMA_TRANSFER;
+    while (numberOfSamplesInDMATransfer & (numberOfSamplesInDMATransfer - 1)) {
+
+        numberOfSamplesInDMATransfer = numberOfSamplesInDMATransfer & (numberOfSamplesInDMATransfer - 1);
+
+    }
+
+    numberOfSamplesInDMATransfer *= configSettings->sampleRateDivider;
 ```
-The number of samples to be collected and the size of the WAV file header, in terms of samples, are then calculated.
+
+We calculate the number of 32KB sectors to record after any amplitude threshold is triggered.
 
 ```C
+    /* Calculate the minimum amplitude threshold duration */
+
+    uint32_t numberOfAmplitudeThresholdBuffers = ROUNDED_UP_DIV(configSettings->minimumAmplitudeThresholdDuration * effectiveSampleRate, NUMBER_OF_SAMPLES_IN_BUFFER);
+```
+
+We then initialise the termination conditions and start the microphone samples.
+
+```C
+    /* Initialise termination conditions */
+
+    bool supplyVoltageLow = false;
+
+    microphoneChanged = false;
+
+    /* Initialise microphone for recording */
+
+    AudioMoth_enableExternalSRAM();
+
+    bool externalMicrophone = AudioMoth_enableMicrophone(configSettings->gain, configSettings->clockDivider, configSettings->acquisitionCycles, configSettings->oversampleRate);
+
+    AudioMoth_initialiseDirectMemoryAccess(primaryBuffer, secondaryBuffer, numberOfSamplesInDMATransfer);
+
+    AudioMoth_startMicrophoneSamples(configSettings->sampleRate);
+```
+
+We can then open the file on the SD card.
+
+```C
+    /* Show LED for SD card activity */
+
+    if (enableLED) AudioMoth_setRedLED(true);
+
+    /* Open a file with the current local time as the name */
+
+    static char filename[MAXIMUM_FILE_NAME_LENGTH];
+
+    generateFilename(filename, timeOfNextRecording);
+
+    FLASH_LED_AND_RETURN_ON_ERROR(AudioMoth_openFile(filename));
+
+    AudioMoth_setRedLED(false);
+```
+
+We measure how long this file opening took so that the device wakes up in time to make the next recording.
+
+```C
+    /* Measure the time difference from the start time */
+
+    AudioMoth_getTime(fileOpenTime, fileOpenMilliseconds);
+
+    int64_t millisecondsUntilRecordingShouldStart = (int64_t)timeOfNextRecording * MILLISECONDS_IN_SECOND - (int64_t)*fileOpenTime * MILLISECONDS_IN_SECOND - (int64_t)*fileOpenMilliseconds;
+```
+
+Then we calculate how long we have to wait until the recording should start. Reducing the length of the recording if we have missed the intended start.
+
+```C
+    /* Calculate the actual recording start time if the intended start has been missed */
+
+    uint32_t timeOffset = millisecondsUntilRecordingShouldStart < 0 ? MIN(1 - millisecondsUntilRecordingShouldStart / MILLISECONDS_IN_SECOND, recordDuration) : 0;
+
+    recordDuration -= timeOffset;
+```
+
+We can then wait for the appropriate time to start the recording.
+
+```C
+    /* Wait until the recording start time */
+
+    uint32_t time;
+
+    do {
+
+        AudioMoth_getTime(&time, NULL);
+
+    } while (time < timeOfNextRecording + timeOffset && !microphoneChanged && !switchPositionChanged);
+```
+
+We can now calculate the length of the recording; cutting it short if it exceeds the maximum file length.
+
+```C
+    /* Calculate recording parameters */
+
     uint32_t numberOfSamplesInHeader = sizeof(wavHeader) / NUMBER_OF_BYTES_IN_SAMPLE;
 
     uint32_t maximumNumberOfSeconds = (MAXIMUM_WAV_FILE_SIZE - sizeof(wavHeader)) / NUMBER_OF_BYTES_IN_SAMPLE / effectiveSampleRate;
@@ -1565,54 +1769,10 @@ The number of samples to be collected and the size of the WAV file header, in te
     uint32_t numberOfSamples = effectiveSampleRate * (fileSizeLimited ? maximumNumberOfSeconds : recordDuration);
 ```
 
-The external SRAM and microphone are then enabled and the collection of microphone samples started at the set sample rate.
+We can then initialise the main recording loop.
 
 ```C
-    /* Initialise microphone for recording */
-
-    AudioMoth_enableExternalSRAM();
-
-    AudioMoth_enableMicrophone(configSettings->gain, configSettings->clockDivider, configSettings->acquisitionCycles, configSettings->oversampleRate);
-
-    AudioMoth_initialiseDirectMemoryAccess(primaryBuffer, secondaryBuffer, NUMBER_OF_SAMPLES_IN_DMA_TRANSFER);
-
-    AudioMoth_startMicrophoneSamples(configSettings->sampleRate);
-```
-
-The microSD card is powered up and the file system initialised. A new file is opened whose name is the current local time using the long-file name (LFN) feature of the file system.
-
-```C
-    /* Show LED for SD card activity */
-   
-    if (enableLED) AudioMoth_setRedLED(true);
-
-    /* Open a file with the current local time as the name */
-
-    time_t rawtime = currentTime + configSettings->timezoneHours * SECONDS_IN_HOUR + configSettings->timezoneMinutes * SECONDS_IN_MINUTE;
-
-    struct tm *time = gmtime(&rawtime);
-
-    sprintf(fileName, "%04d%02d%02d_%02d%02d%02d", 1900 + time->tm_year, time->tm_mon + 1, time->tm_mday, time->tm_hour, time->tm_min, time->tm_sec);
-
-    char *extension = configSettings->amplitudeThreshold > 0 ? "T.WAV" : ".WAV";
-
-    strcpy(fileName + 15, extension);
-
-    FLASH_LED_AND_RETURN_ON_ERROR(AudioMoth_openFile(fileName));
-
-    AudioMoth_setRedLED(false);
-```
-
-The main recording loop then starts.
-
-```C
-    /* Termination conditions */
-
-    switchPositionChanged = false;
-
-    bool supplyVoltageLow = false;
-
-    /* Main record loop */
+    /* Initialise main loop variables */
 
     uint32_t readBuffer = 0;
 
@@ -1624,34 +1784,51 @@ The main recording loop then starts.
 
     uint32_t totalNumberOfCompressedSamples = 0;
 
-    /* Ensure main loop doesn't start if the last buffer is currently being written to */
+    uint32_t amplitudeThresholdBuffersWritten = 0;
 
-    while (writeBuffer == NUMBER_OF_BUFFERS - 1) { }
+    bool amplitudeThresholdHasBeenTriggered = false;
 ```
 
-The outer loop continues until the required samples have been written to the microSD card or the recording is cancelled.
+We are now ready to start the DMA transfer processing.
+
+```C
+    /* Start processing DMA transfers */
+
+    shouldProcessTransfers = true;
+```
+
+The main recording loop can now start. 
 
 ```C
     /* Main recording loop */
 
-    while (samplesWritten < numberOfSamples + numberOfSamplesInHeader && !switchPositionChanged && !supplyVoltageLow) {
-
+        while (samplesWritten < numberOfSamples + numberOfSamplesInHeader && !microphoneChanged && !switchPositionChanged && !supplyVoltageLow) {
 ```
 
 The inner loop waits until the writeBuffer is ahead of the readBuffer and then writes samples to the microSD card.
 
 ```C
-       while (readBuffer != writeBuffer && samplesWritten < numberOfSamples + numberOfSamplesInHeader && !switchPositionChanged && !supplyVoltageLow) {
+        while (readBuffer != writeBuffer && samplesWritten < numberOfSamples + numberOfSamplesInHeader && !microphoneChanged && !switchPositionChanged && !supplyVoltageLow) {
 ```
 
 The main writing loops decides if each buffer should be written to the SD card or not depending on whether threshold recording is specified and the amplitude has exceeded the threshold.
 
 ```C
-            /* Write the appropriate number of bytes to the SD card */
+            /* Determine the appropriate number of bytes to the SD card */
 
             uint32_t numberOfSamplesToWrite = MIN(numberOfSamples + numberOfSamplesInHeader - samplesWritten, NUMBER_OF_SAMPLES_IN_BUFFER);
 
-            if (!writeIndicator[readBuffer] && buffersProcessed > 0 && numberOfSamplesToWrite == NUMBER_OF_SAMPLES_IN_BUFFER) {
+            /* Check if this buffer should actually be written to the SD card */
+
+            amplitudeThresholdHasBeenTriggered |= writeIndicator[readBuffer];
+
+            amplitudeThresholdBuffersWritten = writeIndicator[readBuffer] ? 0 : amplitudeThresholdBuffersWritten + 1;
+
+            bool shouldWriteThisSector = writeIndicator[readBuffer] || (amplitudeThresholdHasBeenTriggered && amplitudeThresholdBuffersWritten < numberOfAmplitudeThresholdBuffers);
+
+            /* Compress the buffer or write the buffer to SD card */
+
+            if (shouldWriteThisSector == false && buffersProcessed > 0 && numberOfSamplesToWrite == NUMBER_OF_SAMPLES_IN_BUFFER) {
 
                 numberOfCompressedBuffers += NUMBER_OF_BYTES_IN_SAMPLE * NUMBER_OF_SAMPLES_IN_BUFFER / COMPRESSION_BUFFER_SIZE_IN_BYTES;
 
@@ -1675,16 +1852,40 @@ The main writing loops decides if each buffer should be written to the SD card o
 
                 }
 
-                /* Write the buffer */
+                /* Either write the buffer or write a blank buffer */
 
-                FLASH_LED_AND_RETURN_ON_ERROR(AudioMoth_writeToFile(buffers[readBuffer], NUMBER_OF_BYTES_IN_SAMPLE * numberOfSamplesToWrite));
+                if (shouldWriteThisSector) {
+
+                    FLASH_LED_AND_RETURN_ON_ERROR(AudioMoth_writeToFile(buffers[readBuffer], NUMBER_OF_BYTES_IN_SAMPLE * numberOfSamplesToWrite));
+
+                } else {
+
+                    clearCompressionBuffer();
+
+                    uint32_t numberOfBlankSamplesToWrite = numberOfSamplesToWrite;
+
+                    while (numberOfBlankSamplesToWrite > 0) {
+
+                        uint32_t numberOfSmples = MIN(numberOfBlankSamplesToWrite, COMPRESSION_BUFFER_SIZE_IN_BYTES / NUMBER_OF_BYTES_IN_SAMPLE);
+
+                        FLASH_LED_AND_RETURN_ON_ERROR(AudioMoth_writeToFile(compressionBuffer, NUMBER_OF_BYTES_IN_SAMPLE * numberOfSmples));
+
+                        numberOfBlankSamplesToWrite -= numberOfSmples;
+
+                    }
+
+                }
 
                 /* Clear LED */
 
                 AudioMoth_setRedLED(false);
 
             }
+```
 
+The buffer counter is then incremented.
+
+```C
             /* Increment buffer counters */
 
             readBuffer = (readBuffer + 1) & (NUMBER_OF_BUFFERS - 1);
@@ -1747,13 +1948,25 @@ Any remaining compression buffer information is now written.
 At this point all the data has been written to the microSD card but the file has no header. The header information is first updated.
 
 ```C
+    /* Determine recording state */
+
+    AM_recordingState_t recordingState = RECORDING_OKAY;
+
+    if (fileSizeLimited) recordingState = FILE_SIZE_LIMITED;
+
+    if (supplyVoltageLow) recordingState = SUPPLY_VOLTAGE_LOW;
+
+    if (switchPositionChanged) recordingState = SWITCH_CHANGED;
+
+    if (microphoneChanged) recordingState = MICROPHONE_CHANGED;
+
     /* Initialise the WAV header */
 
     samplesWritten = MAX(numberOfSamplesInHeader, samplesWritten);
 
     setHeaderDetails(&wavHeader, effectiveSampleRate, samplesWritten - numberOfSamplesInHeader - totalNumberOfCompressedSamples);
 
-    setHeaderComment(&wavHeader, currentTime, configSettings->timezoneHours, configSettings->timezoneMinutes, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, configSettings->gain, extendedBatteryState, temperature, switchPositionChanged, supplyVoltageLow, fileSizeLimited, configSettings->amplitudeThreshold, requestedFilterType, configSettings->lowerFilterFreq, configSettings->higherFilterFreq);
+    setHeaderComment(&wavHeader, timeOfNextRecording + timeOffset, configSettings->timezoneHours, configSettings->timezoneMinutes, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, deploymentID, defaultDeploymentID, configSettings->gain, extendedBatteryState, temperature, externalMicrophone, recordingState, configSettings->amplitudeThreshold, requestedFilterType, configSettings->lowerFilterFreq, configSettings->higherFilterFreq);
 
     /* Write the header */
 
@@ -1770,21 +1983,37 @@ At this point all the data has been written to the microSD card but the file has
     AudioMoth_setRedLED(false);
 ```
 
+If the file opening took too long, the file must now be renamed so that the file name matches the actual recording start time.
+
+```C
+    /* Rename the file if necessary */
+
+    static char newFilename[MAXIMUM_FILE_NAME_LENGTH];
+
+    if (timeOffset > 0) {
+
+        generateFilename(newFilename, timeOfNextRecording + timeOffset);
+
+        if (enableLED) AudioMoth_setRedLED(true);
+
+        FLASH_LED_AND_RETURN_ON_ERROR(AudioMoth_renameFile(filename, newFilename));
+
+        AudioMoth_setRedLED(false);
+
+    }
+```
+
 Finally, the function returns with the correct state.
 
 ```C
-    /* Return with state */
+    /* Return recording state */
 
-    if (switchPositionChanged) return SWITCH_CHANGED;
+    return recordingState;
 
-    if (supplyVoltageLow) return SUPPLY_VOLTAGE_LOW;
-
-    if (fileSizeLimited) return FILE_SIZE_LIMITED;
-
-    return RECORDING_OKAY;
+}
 ```
 
-When using scheduled recordings the application must determine when the next recording should take place and how long it should be. Recordings that overrun the end of a recording period are automatically truncated. If the switch is moved to CUSTOM mode whilst the time is already inside one of the recording periods, the recording will wait for the appropriate cycle to start to ensure that the time stamps of recordings on this and subsequent days match.
+When using scheduled recordings the application must determine when the next recording should take place and how long it should be. Recordings that overrun the end of a recording period are automatically truncated. If the switch is moved to CUSTOM mode whilst the time is already inside one of the recording periods, the recording will wait for the start of the next recording period, or start recording immediately if it is within a recording period.
 
 ```C
 /* Schedule recordings */
@@ -1960,20 +2189,44 @@ done:
 }
 ```
 
-When the switch position is moved into the USB position, the application flashes the red LED to indicate the current battery state (four times for full and once for low). If the battery voltage is too low for normal operation the red LED will flash ten times in quick succession.
+When the switch position is moved into the USB position, the application flashes the red LED to indicate the current battery state. There are two conventions depending on the battery type. In both cases, if the battery voltage is too low for normal operation the red LED will flash ten times in quick succession.
 
 ```C
-static void flashLedToIndicateBatteryLife(void){
+/* Flash LED according to battery life */
+
+static void flashLedToIndicateBatteryLife(void) {
 
     uint32_t numberOfFlashes = LOW_BATTERY_LED_FLASHES;
 
-    AM_batteryState_t batteryState = AudioMoth_getBatteryState();
+    uint32_t supplyVoltage = AudioMoth_getSupplyVoltage();
 
-    /* Set number of flashes according to battery state */
+    if (configSettings->batteryLevelDisplayType == NIMH_LIPO_BATTERY_VOLTAGE) {
 
-    if (batteryState > AM_BATTERY_LOW) {
+        /* Set number of flashes according to battery voltage */
 
-        numberOfFlashes = (batteryState >= AM_BATTERY_4V6) ? 4 : (batteryState >= AM_BATTERY_4V4) ? 3 : (batteryState >= AM_BATTERY_4V0) ? 2 : 1;
+        AM_extendedBatteryState_t batteryState = AudioMoth_getExtendedBatteryState(supplyVoltage);
+
+        if (batteryState > AM_EXT_BAT_4V3) {
+
+            numberOfFlashes = 1;
+
+        } else if (batteryState > AM_EXT_BAT_3V5) {
+
+            numberOfFlashes = AM_EXT_BAT_4V4 - batteryState;
+
+        }
+
+    } else {
+
+        /* Set number of flashes according to battery state */
+
+        AM_batteryState_t batteryState = AudioMoth_getBatteryState(supplyVoltage);
+
+        if (batteryState > AM_BATTERY_LOW) {
+
+            numberOfFlashes = (batteryState >= AM_BATTERY_4V6) ? 4 : (batteryState >= AM_BATTERY_4V4) ? 3 : (batteryState >= AM_BATTERY_4V0) ? 2 : 1;
+
+        }
 
     }
 
