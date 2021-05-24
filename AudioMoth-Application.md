@@ -105,9 +105,10 @@ A number of constants are then defined for the digital filters.
 
 #define FILTER_FREQ_MULTIPLIER              100
 
-/* DC filter constant */
+/* DC filter constants */
 
-#define DC_BLOCKING_FREQ                    48
+#define LOW_DC_BLOCKING_FREQ                8
+#define DEFAULT_DC_BLOCKING_FREQ            48
 ```
 
 The minimum operating voltage of the device is defined.
@@ -279,10 +280,146 @@ static wavHeader_t wavHeader = {
     .data = {.id = "data", .size = 0}
 };
 ```
-
-Two utility functions allow details in the header to be updated. These include setting the sample rate and length of the recording, and also writing the unique ID of the device, the timestamp of the recording, and the battery state of the device into the comment field of the header.
+The device is configured by data structures exchanged over USB. The application code must define the format of this data structure and provide a static default data structure.
 
 ```C
+/* USB configuration data structure */
+
+#pragma pack(push, 1)
+
+typedef struct {
+    uint16_t startMinutes;
+    uint16_t stopMinutes;
+} startStopPeriod_t;
+
+typedef struct {
+    uint32_t time;
+    uint8_t gain;
+    uint8_t clockDivider;
+    uint8_t acquisitionCycles;
+    uint8_t oversampleRate;
+    uint32_t sampleRate;
+    uint8_t sampleRateDivider;
+    uint16_t sleepDuration;
+    uint16_t recordDuration;
+    uint8_t enableLED;
+    uint8_t activeStartStopPeriods;
+    startStopPeriod_t startStopPeriods[MAX_START_STOP_PERIODS];
+    int8_t timezoneHours;
+    uint8_t enableLowVoltageCutoff;
+    uint8_t disableBatteryLevelDisplay;
+    int8_t timezoneMinutes;
+    uint8_t disableSleepRecordCycle;
+    uint32_t earliestRecordingTime;
+    uint32_t latestRecordingTime;
+    uint16_t lowerFilterFreq;
+    uint16_t higherFilterFreq;
+    uint16_t amplitudeThreshold;
+    uint8_t requireAcousticConfiguration : 1;
+    AM_batteryLevelDisplayType_t batteryLevelDisplayType : 1;
+    uint8_t minimumTriggerDuration : 6;
+    uint8_t enableAmplitudeThresholdDecibelScale : 1;
+    uint8_t amplitudeThresholdDecibels : 7; 
+    uint8_t enableAmplitudeThresholdPercentageScale : 1;
+    uint8_t amplitudeThresholdPercentageMantissa : 4; 
+    int8_t amplitudeThresholdPercentageExponent : 3; 
+    uint8_t enableEnergySaverMode : 1; 
+    uint8_t disable48HzDCBlockingFilter : 1;
+} configSettings_t;
+
+#pragma pack(pop)
+
+static const configSettings_t defaultConfigSettings = {
+    .time = 0,
+    .gain = 2,
+    .clockDivider = 4,
+    .acquisitionCycles = 16,
+    .oversampleRate = 1,
+    .sampleRate = 384000,
+    .sampleRateDivider = 8,
+    .sleepDuration = 5,
+    .recordDuration = 55,
+    .enableLED = 1,
+    .activeStartStopPeriods = 1,
+    .startStopPeriods = {
+        {.startMinutes = 000, .stopMinutes = 1440},
+        {.startMinutes = 000, .stopMinutes = 1440},
+        {.startMinutes = 000, .stopMinutes = 1440},
+        {.startMinutes = 000, .stopMinutes = 1440},
+        {.startMinutes = 000, .stopMinutes = 1440}
+    },
+    .timezoneHours = 0,
+    .enableLowVoltageCutoff = 1,
+    .disableBatteryLevelDisplay = 0,
+    .timezoneMinutes = 0,
+    .disableSleepRecordCycle = 0,
+    .earliestRecordingTime = 0,
+    .latestRecordingTime = 0,
+    .lowerFilterFreq = 0,
+    .higherFilterFreq = 0,
+    .amplitudeThreshold = 0,
+    .requireAcousticConfiguration = 0,
+    .batteryLevelDisplayType = BATTERY_LEVEL,
+    .minimumTriggerDuration = 0,
+    .enableAmplitudeThresholdDecibelScale = 0,
+    .amplitudeThresholdDecibels = 0,
+    .enableAmplitudeThresholdPercentageScale = 0,
+    .amplitudeThresholdPercentageMantissa = 0,
+    .amplitudeThresholdPercentageExponent = 0,
+    .enableEnergySaverMode = 0,
+    .disable48HzDCBlockingFilter = 0
+};
+```
+
+A data structure is used to store the configuration in flash.
+
+```C
+/* Persistent configuration data structure */
+
+#pragma pack(push, 1)
+
+typedef struct {
+    uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH];
+    uint8_t firmwareDescription[AM_FIRMWARE_DESCRIPTION_LENGTH];
+    configSettings_t configSettings;
+} persistentConfigSettings_t;
+
+#pragma pack(pop)
+```
+
+Four utility functions allow details in the header to be updated. These include setting the sample rate and length of the recording, and also writing the unique ID of the device, the timestamp of the recording, and the battery state of the device into the comment field of the header.
+
+```C
+/* Functions to format header and configuration components */
+
+static uint32_t formatDecibels(char *dest, uint32_t value) {
+
+    if (value) return sprintf(dest, "-%lu dB", value);
+
+    memcpy(dest, "0 dB", 4);
+
+    return 4;
+
+}
+
+static uint32_t formatPercentage(char *dest, uint32_t mantissa, int32_t exponent) {
+
+    uint32_t length = exponent < 0 ? 1 - exponent : 0;
+
+    memcpy(dest, "0.0000", length);
+
+    length += sprintf(dest + length, "%lu", mantissa);
+
+    while (exponent-- > 0) dest[length++] = '0';
+
+    dest[length++] = '%';
+
+    return length;
+
+}
+
+/* Functions to set WAV header details and comment */
+
 void setHeaderDetails(uint32_t sampleRate, uint32_t numberOfSamples) {
 
     wavHeader.wavFormat.samplesPerSecond = sampleRate;
@@ -292,11 +429,11 @@ void setHeaderDetails(uint32_t sampleRate, uint32_t numberOfSamples) {
 
 }
 
-static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_t timezoneHours, int8_t timezoneMinutes, uint8_t *serialNumber, uint8_t *deploymentID, uint8_t *defaultDeploymentID, uint32_t gain, AM_extendedBatteryState_t extendedBatteryState, int32_t temperature, bool externalMicrophone, AM_recordingState_t recordingState, uint32_t amplitudeThreshold, AM_filterType_t filterType, uint32_t lowerFilterFreq, uint32_t higherFilterFreq) {
+static void setHeaderComment(wavHeader_t *wavHeader, configSettings_t *configSettings, uint32_t currentTime, uint8_t *serialNumber, uint8_t *deploymentID, uint8_t *defaultDeploymentID, AM_extendedBatteryState_t extendedBatteryState, int32_t temperature, bool externalMicrophone, AM_recordingState_t recordingState, AM_filterType_t filterType) {
 
-    time_t rawtime = currentTime + timezoneHours * SECONDS_IN_HOUR + timezoneMinutes * SECONDS_IN_MINUTE;
+    time_t rawTime = currentTime + configSettings->timezoneHours * SECONDS_IN_HOUR + configSettings->timezoneMinutes * SECONDS_IN_MINUTE;
 
-    struct tm *time = gmtime(&rawtime);
+    struct tm *time = gmtime(&rawTime);
 
     /* Format artist field */
 
@@ -309,6 +446,10 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
     char *comment = wavHeader->icmt.comment;
 
     comment += sprintf(comment, "Recorded at %02d:%02d:%02d %02d/%02d/%04d (UTC", time->tm_hour, time->tm_min, time->tm_sec, time->tm_mday, 1 + time->tm_mon, 1900 + time->tm_year);
+
+    int8_t timezoneHours = configSettings->timezoneHours;
+
+    int8_t timezoneMinutes = configSettings->timezoneMinutes;
 
     if (timezoneHours < 0) {
 
@@ -348,7 +489,7 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
 
     static char *gainSettings[5] = {"low", "low-medium", "medium", "medium-high", "high"};
 
-    comment += sprintf(comment, "at %s gain setting while battery state was ", gainSettings[gain]);
+    comment += sprintf(comment, "at %s gain while battery was ", gainSettings[configSettings->gain]);
 
     if (extendedBatteryState == AM_EXT_BAT_LOW) {
 
@@ -362,7 +503,7 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
 
         uint32_t batteryVoltage =  extendedBatteryState + AM_EXT_BAT_STATE_OFFSET / AM_BATTERY_STATE_INCREMENT;
 
-        comment += sprintf(comment, "%01d.%01dV", (unsigned int)batteryVoltage / 10, (unsigned int)batteryVoltage % 10);
+        comment += sprintf(comment, "%01ld.%01ldV", batteryVoltage / 10, batteryVoltage % 10);
 
     }
 
@@ -370,31 +511,49 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
 
     uint32_t temperatureInDecidegrees = ROUNDED_DIV(ABS(temperature), 100);
 
-    comment += sprintf(comment, " and temperature was %s%d.%dC.", sign, (unsigned int)temperatureInDecidegrees / 10, (unsigned int)temperatureInDecidegrees % 10);
+    comment += sprintf(comment, " and temperature was %s%ld.%ldC.", sign, temperatureInDecidegrees / 10, temperatureInDecidegrees % 10);
+    
+    bool amplitudeThresholdEnabled = configSettings->amplitudeThreshold > 0 || configSettings->enableAmplitudeThresholdDecibelScale || configSettings->enableAmplitudeThresholdPercentageScale;
 
-    if (amplitudeThreshold > 0) {
+    if (amplitudeThresholdEnabled) comment += sprintf(comment, " Amplitude threshold was ");
 
-        comment += sprintf(comment, " Amplitude threshold was %d.", (unsigned int)amplitudeThreshold);
+    if (configSettings->enableAmplitudeThresholdDecibelScale && configSettings->enableAmplitudeThresholdPercentageScale == false) {
+
+        comment += formatDecibels(comment, configSettings->amplitudeThresholdDecibels);
+
+    } else if (configSettings->enableAmplitudeThresholdPercentageScale && configSettings->enableAmplitudeThresholdDecibelScale == false) {
+
+        comment += formatPercentage(comment, configSettings->amplitudeThresholdPercentageMantissa, configSettings->amplitudeThresholdPercentageExponent);
+
+    } else if (amplitudeThresholdEnabled) {
+
+        comment += sprintf(comment, "%d", configSettings->amplitudeThreshold);
 
     }
 
+    if (amplitudeThresholdEnabled) comment += sprintf(comment, " with %ds minimum trigger duration.", configSettings->minimumTriggerDuration);
+
+    uint16_t lowerFilterFreq = configSettings->lowerFilterFreq;
+
+    uint16_t higherFilterFreq = configSettings->higherFilterFreq;
+
     if (filterType == LOW_PASS_FILTER) {
 
-        comment += sprintf(comment, " Low-pass filter applied with cut-off frequency of %01d.%01dkHz.", (unsigned int)higherFilterFreq / 10, (unsigned int)higherFilterFreq % 10);
+        comment += sprintf(comment, " Low-pass filter with frequency of %01d.%01dkHz applied.", higherFilterFreq / 10, higherFilterFreq % 10);
 
     } else if (filterType == BAND_PASS_FILTER) {
 
-        comment += sprintf(comment, " Band-pass filter applied with cut-off frequencies of %01d.%01dkHz and %01d.%01dkHz.", (unsigned int)lowerFilterFreq / 10, (unsigned int)lowerFilterFreq % 10, (unsigned int)higherFilterFreq / 10, (unsigned int)higherFilterFreq % 10);
+        comment += sprintf(comment, " Band-pass filter with frequencies of %01d.%01dkHz and %01d.%01dkHz applied.", lowerFilterFreq / 10, lowerFilterFreq % 10, higherFilterFreq / 10, higherFilterFreq % 10);
 
     } else if (filterType == HIGH_PASS_FILTER) {
 
-        comment += sprintf(comment, " High-pass filter applied with cut-off frequency of %01d.%01dkHz.", (unsigned int)lowerFilterFreq / 10, (unsigned int)lowerFilterFreq % 10);
+        comment += sprintf(comment, " High-pass filter with frequency of %01d.%01dkHz applied.", lowerFilterFreq / 10, lowerFilterFreq % 10);
 
     }
 
     if (recordingState != RECORDING_OKAY) {
 
-        comment += sprintf(comment, " Recording cancelled before completion due to ");
+        comment += sprintf(comment, " Recording stopped due to ");
 
         if (recordingState == MICROPHONE_CHANGED) {
 
@@ -402,7 +561,7 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
 
         } else if (recordingState == SWITCH_CHANGED) {
 
-            comment += sprintf(comment, "change of switch position.");
+            comment += sprintf(comment, "switch position change.");
 
         } else if (recordingState == SUPPLY_VOLTAGE_LOW) {
 
@@ -417,99 +576,6 @@ static void setHeaderComment(wavHeader_t *wavHeader, uint32_t currentTime, int8_
     }
 
 }
-```
-
-The device is configured by data structures exchanged over USB. The application code must define the format of this data structure and provide a static default data structure.
-
-```C
-/* USB configuration data structure */
-
-#pragma pack(push, 1)
-
-typedef struct {
-    uint16_t startMinutes;
-    uint16_t stopMinutes;
-} startStopPeriod_t;
-
-typedef struct {
-    uint32_t time;
-    uint8_t gain;
-    uint8_t clockDivider;
-    uint8_t acquisitionCycles;
-    uint8_t oversampleRate;
-    uint32_t sampleRate;
-    uint8_t sampleRateDivider;
-    uint16_t sleepDuration;
-    uint16_t recordDuration;
-    uint8_t enableLED;
-    uint8_t activeStartStopPeriods;
-    startStopPeriod_t startStopPeriods[MAX_START_STOP_PERIODS];
-    int8_t timezoneHours;
-    uint8_t enableLowVoltageCutoff;
-    uint8_t disableBatteryLevelDisplay;
-    int8_t timezoneMinutes;
-    uint8_t disableSleepRecordCycle;
-    uint32_t earliestRecordingTime;
-    uint32_t latestRecordingTime;
-    uint16_t lowerFilterFreq;
-    uint16_t higherFilterFreq;
-    uint16_t amplitudeThreshold;
-    uint8_t requireAcousticConfiguration : 1;
-    AM_batteryLevelDisplayType_t batteryLevelDisplayType : 1;
-    uint8_t minimumAmplitudeThresholdDuration : 6;
-} configSettings_t;
-
-#pragma pack(pop)
-
-static const configSettings_t defaultConfigSettings = {
-    .time = 0,
-    .gain = 2,
-    .clockDivider = 4,
-    .acquisitionCycles = 16,
-    .oversampleRate = 1,
-    .sampleRate = 384000,
-    .sampleRateDivider = 8,
-    .sleepDuration = 5,
-    .recordDuration = 55,
-    .enableLED = 1,
-    .activeStartStopPeriods = 0,
-    .startStopPeriods = {
-        {.startMinutes = 000, .stopMinutes = 060},
-        {.startMinutes = 120, .stopMinutes = 180},
-        {.startMinutes = 240, .stopMinutes = 300},
-        {.startMinutes = 360, .stopMinutes = 420},
-        {.startMinutes = 480, .stopMinutes = 540}
-    },
-    .timezoneHours = 0,
-    .enableLowVoltageCutoff = 1,
-    .disableBatteryLevelDisplay = 0,
-    .timezoneMinutes = 0,
-    .disableSleepRecordCycle = 0,
-    .earliestRecordingTime = 0,
-    .latestRecordingTime = 0,
-    .lowerFilterFreq = 0,
-    .higherFilterFreq = 0,
-    .amplitudeThreshold = 0,
-    .requireAcousticConfiguration = 0,
-    .batteryLevelDisplayType = BATTERY_LEVEL,
-    .minimumAmplitudeThresholdDuration = 0
-};
-```
-
-A data structure is used to store the configuration in flash.
-
-```C
-/* Persistent configuration data structure */
-
-#pragma pack(push, 1)
-
-typedef struct {
-    uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH];
-    uint8_t firmwareDescription[AM_FIRMWARE_DESCRIPTION_LENGTH];
-    configSettings_t configSettings;
-} persistentConfigSettings_t;
-
-#pragma pack(pop)
 ```
 
 A function is provided to write the configuration to the file system.
@@ -559,7 +625,7 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     RETURN_BOOL_ON_ERROR(AudioMoth_writeToFile(configBuffer, length));
 
-    length = sprintf(configBuffer, "\n\nSample rate (Hz)                : %d\n", (unsigned int)configSettings->sampleRate / (unsigned int)configSettings->sampleRateDivider);
+    length = sprintf(configBuffer, "\n\nSample rate (Hz)                : %ld\n", configSettings->sampleRate / configSettings->sampleRateDivider);
 
     static char *gainSettings[5] = {"Low", "Low-Medium", "Medium", "Medium-High", "High"};
 
@@ -573,7 +639,7 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     } else {
 
-        length += sprintf(configBuffer + length, "%d", (unsigned int)configSettings->sleepDuration);
+        length += sprintf(configBuffer + length, "%d", configSettings->sleepDuration);
 
     }
 
@@ -585,13 +651,13 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     } else {
 
-        length += sprintf(configBuffer + length, "%d", (unsigned int)configSettings->recordDuration);
+        length += sprintf(configBuffer + length, "%d", configSettings->recordDuration);
 
     }
 
     RETURN_BOOL_ON_ERROR(AudioMoth_writeToFile(configBuffer, length));
 
-    length = sprintf(configBuffer, "\n\nActive recording periods        : %d\n", (unsigned int)configSettings->activeStartStopPeriods);
+    length = sprintf(configBuffer, "\n\nActive recording periods        : %d\n", configSettings->activeStartStopPeriods);
 
     for (uint32_t i = 0; i < configSettings->activeStartStopPeriods; i += 1) {
 
@@ -601,7 +667,7 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
         if (i == 0) length += sprintf(configBuffer + length, "\n");
 
-        length += sprintf(configBuffer + length, "Recording period %d              : %02d:%02d - %02d:%02d (UTC)\n", (unsigned int)i + 1, (unsigned int)startMinutes / 60, (unsigned int)startMinutes % 60, (unsigned int)stopMinutes / 60, (unsigned int)stopMinutes % 60);
+        length += sprintf(configBuffer + length, "Recording period %ld              : %02ld:%02ld - %02ld:%02ld (UTC)\n", i + 1, startMinutes / 60, startMinutes % 60, stopMinutes / 60, stopMinutes % 60);
 
     }
 
@@ -613,7 +679,9 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     } else {
 
-        struct tm *time = gmtime((time_t*)&configSettings->earliestRecordingTime);
+        time_t rawTime = configSettings->earliestRecordingTime;
+
+        struct tm *time = gmtime(&rawTime);
 
         length += sprintf(configBuffer + length, "%04d-%02d-%02d %02d:%02d:%02d (UTC)", 1900 + time->tm_year, time->tm_mon + 1, time->tm_mday, time->tm_hour, time->tm_min, time->tm_sec);
 
@@ -627,7 +695,9 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     } else {
 
-        struct tm *time = gmtime((time_t*)&configSettings->latestRecordingTime);
+        time_t rawTime = configSettings->latestRecordingTime;
+
+        struct tm *time = gmtime(&rawTime);
 
         length += sprintf(configBuffer + length, "%04d-%02d-%02d %02d:%02d:%02d (UTC)", 1900 + time->tm_year, time->tm_mon + 1, time->tm_mday, time->tm_hour, time->tm_min, time->tm_sec);
 
@@ -643,39 +713,49 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     } else if (configSettings->lowerFilterFreq == UINT16_MAX) {
 
-        length += sprintf(configBuffer + length, "Low-pass (%d.%dkHz)", (unsigned int)configSettings->higherFilterFreq / 10, (unsigned int)configSettings->higherFilterFreq % 10);
+        length += sprintf(configBuffer + length, "Low-pass (%d.%dkHz)", configSettings->higherFilterFreq / 10, configSettings->higherFilterFreq % 10);
 
     } else if (configSettings->higherFilterFreq == UINT16_MAX) {
 
-        length += sprintf(configBuffer + length, "High-pass (%d.%dkHz)", (unsigned int)configSettings->lowerFilterFreq / 10, (unsigned int)configSettings->lowerFilterFreq % 10);
+        length += sprintf(configBuffer + length, "High-pass (%d.%dkHz)", configSettings->lowerFilterFreq / 10, configSettings->lowerFilterFreq % 10);
 
     } else {
 
-        length += sprintf(configBuffer + length, "Band-pass (%d.%dkHz - %d.%dkHz)", (unsigned int)configSettings->lowerFilterFreq / 10, (unsigned int)configSettings->lowerFilterFreq % 10, (unsigned int)configSettings->higherFilterFreq / 10, (unsigned int)configSettings->higherFilterFreq % 10);
+        length += sprintf(configBuffer + length, "Band-pass (%d.%dkHz - %d.%dkHz)", configSettings->lowerFilterFreq / 10, configSettings->lowerFilterFreq % 10, configSettings->higherFilterFreq / 10, configSettings->higherFilterFreq % 10);
 
     }
 
     length += sprintf(configBuffer + length, "\nAmplitude threshold             : ");
 
-    if (configSettings->amplitudeThreshold == 0) {
+    bool amplitudeThresholdEnabled = configSettings->amplitudeThreshold > 0 || configSettings->enableAmplitudeThresholdDecibelScale || configSettings->enableAmplitudeThresholdPercentageScale;
 
-        length += sprintf(configBuffer + length, "-");
+    if (configSettings->enableAmplitudeThresholdDecibelScale && configSettings->enableAmplitudeThresholdPercentageScale == false) {
+
+        length += formatDecibels(configBuffer + length, configSettings->amplitudeThresholdDecibels);
+
+    } else if (configSettings->enableAmplitudeThresholdPercentageScale && configSettings->enableAmplitudeThresholdDecibelScale == false) {
+
+        length += formatPercentage(configBuffer + length, configSettings->amplitudeThresholdPercentageMantissa, configSettings->amplitudeThresholdPercentageExponent);
+
+    } else if (amplitudeThresholdEnabled) {
+
+        length += sprintf(configBuffer + length, "%d", configSettings->amplitudeThreshold);
 
     } else {
 
-        length += sprintf(configBuffer + length, "%d", (unsigned int)configSettings->amplitudeThreshold);
+        length += sprintf(configBuffer + length, "-");
 
     }
 
-    length += sprintf(configBuffer + length, "\nMinimum threshold duration (s)  : ");
+    length += sprintf(configBuffer + length, "\nMinimum trigger duration (s)    : ");
 
-    if (configSettings->minimumAmplitudeThresholdDuration == 0) {
+    if (amplitudeThresholdEnabled) {
 
-        length += sprintf(configBuffer + length, "-");
+        length += sprintf(configBuffer + length, "%d", configSettings->minimumTriggerDuration);
 
     } else {
 
-        length += sprintf(configBuffer + length, "%d", (unsigned int)configSettings->minimumAmplitudeThresholdDuration);
+        length += sprintf(configBuffer + length, "-");
 
     }
 
@@ -683,11 +763,15 @@ static bool writeConfigurationToFile(configSettings_t *configSettings, uint8_t *
 
     length = sprintf(configBuffer, "\n\nEnable LED                      : %s\n", configSettings->enableLED ? "Yes" : "No");
 
-    length += sprintf(configBuffer + length, "Enable low-voltage cutoff       : %s\n", configSettings->enableLowVoltageCutoff ? "Yes" : "No");
+    length += sprintf(configBuffer + length, "Enable low-voltage cut-off      : %s\n", configSettings->enableLowVoltageCutoff ? "Yes" : "No");
 
     length += sprintf(configBuffer + length, "Enable battery level indication : %s\n\n", configSettings->disableBatteryLevelDisplay ? "No" : configSettings->batteryLevelDisplayType == NIMH_LIPO_BATTERY_VOLTAGE ? "Yes (NiMH/LiPo voltage range)" : "Yes");
 
     length += sprintf(configBuffer + length, "Always require acoustic chime   : %s\n", configSettings->requireAcousticConfiguration ? "Yes" : "No");
+
+    length += sprintf(configBuffer + length, "Disable 48Hz DC blocking filter : %s\n", configSettings->disable48HzDCBlockingFilter ? "Yes" : "No");
+
+    length += sprintf(configBuffer + length, "Enable energy saver mode        : %s\n", configSettings->enableEnergySaverMode ? "Yes" : "No");
 
     RETURN_BOOL_ON_ERROR(AudioMoth_writeToFile(configBuffer, length));
 
@@ -713,7 +797,7 @@ static uint8_t *deploymentID = (uint8_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 16);
 
 static uint32_t *readyToMakeRecordings = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 24);
 
-static uint32_t *recordingErrorHasOccured = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 28);
+static uint32_t *recordingErrorHasOccurred = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 28);
 
 static uint32_t *recordingPreparationPeriod = (uint32_t*)(AM_BACKUP_DOMAIN_START_ADDRESS + 32);
 
@@ -812,7 +896,7 @@ We also store the firmware version and description for later retrieval.
 ```C
 /* Firmware version and description */
 
-static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 5, 0};
+static uint8_t firmwareVersion[AM_FIRMWARE_VERSION_LENGTH] = {1, 6, 0};
 
 static uint8_t firmwareDescription[AM_FIRMWARE_DESCRIPTION_LENGTH] = "AudioMoth-Firmware-Basic";
 ```
@@ -856,6 +940,18 @@ static void copyToBackupDomain(uint32_t *dst, uint8_t *src, uint32_t length) {
     }
 
     *(dst + length / 4) = value;
+
+}
+```
+
+A utility function is used to decide if energy saver mode should be used.
+
+```C
+/* Function to select energy saver mode */
+
+static bool isEnergySaverMode(configSettings_t *configSettings) {
+
+    return configSettings->enableEnergySaverMode && configSettings->sampleRate / configSettings->sampleRateDivider <= ENERGY_SAVER_SAMPLE_RATE_THRESHOLD;
 
 }
 ```
@@ -1050,6 +1146,10 @@ The code then checks if the switch has been changed since the last wake up and p
 
          if (*readyToMakeRecordings) {
 
+            /* Enable energy saver mode */
+
+            if (isEnergySaverMode(configSettings)) AudioMoth_setClockDivider(AM_HF_CLK_DIV2);
+
              /* Reset the error flag */
 
              *recordingErrorHasOccured = false;
@@ -1121,6 +1221,10 @@ Otherwise it prepares to make a recording.
     int64_t timeUntilPreparationStart = (int64_t)*timeOfNextRecording * MILLISECONDS_IN_SECOND - (int64_t)*recordingPreparationPeriod - (int64_t)currentTime * MILLISECONDS_IN_SECOND - (int64_t)currentMilliseconds;
 
     if (timeUntilPreparationStart <= 0) {
+
+        /* Enable energy saver mode */
+
+        if (isEnergySaverMode(configSettings)) AudioMoth_setClockDivider(AM_HF_CLK_DIV2);
 
         /* Write configuration if not already done so */
 
@@ -1212,7 +1316,7 @@ On completion of the recording the next recording is scheduled.
 
         if (switchPosition == AM_SWITCH_CUSTOM && (recordingState == SDCARD_WRITE_ERROR || recordingState == SUPPLY_VOLTAGE_LOW)) {
 
-            *recordingErrorHasOccured = true;
+            *recordingErrorHasOccurred = true;
 
         }
 
@@ -1266,7 +1370,7 @@ On completion of the recording the next recording is scheduled.
 
         /* Flash LED to indicate waiting */
 
-        if (*recordingErrorHasOccured) {
+        if (*recordingErrorHasOccurred) {
 
             FLASH_LED(Both, WAITING_LED_FLASH_DURATION);
 
@@ -1418,7 +1522,7 @@ The application packet sent to the device contains the configuration data struct
 ```C
 inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t* receiveBuffer, uint8_t *transmitBuffer, uint32_t size) {
 
-    /* Copy persistent configuration settings to flash */
+    /* Make persistent configuration settings data structure */
 
     static persistentConfigSettings_t persistentConfigSettings __attribute__ ((aligned(UINT32_SIZE_IN_BYTES)));
 
@@ -1428,6 +1532,18 @@ inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t
 
     memcpy(&persistentConfigSettings.configSettings, receiveBuffer + 1,  sizeof(configSettings_t));
 
+    /* Implement energy saver mode changes */
+
+    if (isEnergySaverMode(&persistentConfigSettings.configSettings)) {
+
+        persistentConfigSettings.configSettings.sampleRate /= 2;
+        persistentConfigSettings.configSettings.clockDivider /= 2;
+        persistentConfigSettings.configSettings.sampleRateDivider /= 2;
+
+    }
+
+    /* Copy persistent configuration settings to flash */
+
     uint32_t numberOfBytes = ROUND_UP_TO_MULTIPLE(sizeof(persistentConfigSettings_t), UINT32_SIZE_IN_BYTES);
 
     bool success = AudioMoth_writeToFlashUserDataPage((uint8_t*)&persistentConfigSettings, numberOfBytes);
@@ -1436,11 +1552,23 @@ inline void AudioMoth_usbApplicationPacketReceived(uint32_t messageType, uint8_t
 
         /* Copy the USB packet contents to the back-up register data structure location */
 
-        copyToBackupDomain((uint32_t*)configSettings,  receiveBuffer + 1, sizeof(configSettings_t));
+        copyToBackupDomain((uint32_t*)configSettings,  (uint8_t*)&persistentConfigSettings.configSettings, sizeof(configSettings_t));
 
         /* Copy the back-up register data structure to the USB packet */
 
         copyFromBackupDomain(transmitBuffer + 1, (uint32_t*)configSettings, sizeof(configSettings_t));
+
+        /* Revert energy saver mode changes */
+
+        configSettings_t *tempConfigSettings = (configSettings_t*)(transmitBuffer + 1);
+
+        if (isEnergySaverMode(tempConfigSettings)) {
+
+            tempConfigSettings->sampleRate *= 2;
+            tempConfigSettings->clockDivider *= 2;
+            tempConfigSettings->sampleRateDivider *= 2;
+
+        }        
 
         /* Set the time */
 
@@ -1581,15 +1709,15 @@ We have a small utility function to generate filenames.
 ```C
 /* Generate filename from time */
 
-static void generateFilename(char *fileName, uint32_t timestamp) {
+static void generateFilename(char *fileName, uint32_t timestamp, bool amplitudeThresholdEnabled) {
 
-    time_t rawtime = timestamp + configSettings->timezoneHours * SECONDS_IN_HOUR + configSettings->timezoneMinutes * SECONDS_IN_MINUTE;
+    time_t rawTime = timestamp + configSettings->timezoneHours * SECONDS_IN_HOUR + configSettings->timezoneMinutes * SECONDS_IN_MINUTE;
 
-    struct tm *time = gmtime(&rawtime);
+    struct tm *time = gmtime(&rawTime);
 
     uint32_t length = sprintf(fileName, "%04d%02d%02d_%02d%02d%02d", 1900 + time->tm_year, time->tm_mon + 1, time->tm_mday, time->tm_hour, time->tm_min, time->tm_sec);
 
-    char *extension = configSettings->amplitudeThreshold > 0 ? "T.WAV" : ".WAV";
+    char *extension = amplitudeThresholdEnabled ? "T.WAV" : ".WAV";
 
     strcpy(fileName + length, extension);
 
@@ -1626,29 +1754,31 @@ It then designs the appropriate filters.
 
     /* Set up the digital filter */
 
+    uint32_t blockingFilterFrequency = configSettings->disable48HzDCBlockingFilter ? LOW_DC_BLOCKING_FREQ : DEFAULT_DC_BLOCKING_FREQ;
+
     if (configSettings->lowerFilterFreq == 0 && configSettings->higherFilterFreq == 0) {
 
         requestedFilterType = NO_FILTER;
 
-        DigitalFilter_designHighPassFilter(effectiveSampleRate, DC_BLOCKING_FREQ);
+        DigitalFilter_designHighPassFilter(effectiveSampleRate, blockingFilterFrequency);
 
     } else if (configSettings->lowerFilterFreq == UINT16_MAX) {
 
         requestedFilterType = LOW_PASS_FILTER;
 
-        DigitalFilter_designBandPassFilter(effectiveSampleRate, DC_BLOCKING_FREQ, FILTER_FREQ_MULTIPLIER * configSettings->higherFilterFreq);
+        DigitalFilter_designBandPassFilter(effectiveSampleRate, blockingFilterFrequency, FILTER_FREQ_MULTIPLIER * configSettings->higherFilterFreq);
 
     } else if (configSettings->higherFilterFreq == UINT16_MAX) {
 
         requestedFilterType = HIGH_PASS_FILTER;
 
-        DigitalFilter_designHighPassFilter(effectiveSampleRate, MAX(DC_BLOCKING_FREQ, FILTER_FREQ_MULTIPLIER * configSettings->lowerFilterFreq));
+        DigitalFilter_designHighPassFilter(effectiveSampleRate, MAX(blockingFilterFrequency, FILTER_FREQ_MULTIPLIER * configSettings->lowerFilterFreq));
 
     } else {
 
         requestedFilterType = BAND_PASS_FILTER;
 
-        DigitalFilter_designBandPassFilter(effectiveSampleRate, MAX(DC_BLOCKING_FREQ, FILTER_FREQ_MULTIPLIER * configSettings->lowerFilterFreq), FILTER_FREQ_MULTIPLIER * configSettings->higherFilterFreq);
+        DigitalFilter_designBandPassFilter(effectiveSampleRate, MAX(blockingFilterFrequency, FILTER_FREQ_MULTIPLIER * configSettings->lowerFilterFreq), FILTER_FREQ_MULTIPLIER * configSettings->higherFilterFreq);
 
     }
 
@@ -1710,11 +1840,15 @@ We can then open the file on the SD card.
 
     if (enableLED) AudioMoth_setRedLED(true);
 
+    /* Determine if amplitude threshold is enabled */
+
+    bool amplitudeThresholdEnabled = configSettings->amplitudeThreshold > 0 || configSettings->enableAmplitudeThresholdDecibelScale || configSettings->enableAmplitudeThresholdPercentageScale;
+
     /* Open a file with the current local time as the name */
 
     static char filename[MAXIMUM_FILE_NAME_LENGTH];
 
-    generateFilename(filename, timeOfNextRecording);
+    generateFilename(filename, timeOfNextRecording, amplitudeThresholdEnabled);
 
     FLASH_LED_AND_RETURN_ON_ERROR(AudioMoth_openFile(filename));
 
@@ -1728,17 +1862,25 @@ We measure how long this file opening took so that the device wakes up in time t
 
     AudioMoth_getTime(fileOpenTime, fileOpenMilliseconds);
 
-    int64_t millisecondsUntilRecordingShouldStart = (int64_t)timeOfNextRecording * MILLISECONDS_IN_SECOND - (int64_t)*fileOpenTime * MILLISECONDS_IN_SECOND - (int64_t)*fileOpenMilliseconds;
+    /* Calculate time correction for sample rate due to file header */
+
+    uint32_t numberOfSamplesInHeader = sizeof(wavHeader) / NUMBER_OF_BYTES_IN_SAMPLE;
+
+    uint32_t sampleRateTimeOffset = ROUNDED_DIV(numberOfSamplesInHeader * MILLISECONDS_IN_SECOND, effectiveSampleRate);
 ```
 
 Then we calculate how long we have to wait until the recording should start. Reducing the length of the recording if we have missed the intended start.
 
 ```C
+    /* Calculate time until the recording should start */
+
+    int64_t millisecondsUntilRecordingShouldStart = (int64_t)timeOfNextRecording * MILLISECONDS_IN_SECOND - (int64_t)*fileOpenTime * MILLISECONDS_IN_SECOND - (int64_t)*fileOpenMilliseconds - (int64_t)sampleRateTimeOffset;
+
     /* Calculate the actual recording start time if the intended start has been missed */
 
-    uint32_t timeOffset = millisecondsUntilRecordingShouldStart < 0 ? MIN(1 - millisecondsUntilRecordingShouldStart / MILLISECONDS_IN_SECOND, recordDuration) : 0;
+    uint32_t timeOffset = millisecondsUntilRecordingShouldStart < 0 ? 1 - millisecondsUntilRecordingShouldStart / MILLISECONDS_IN_SECOND : 0;
 
-    recordDuration -= timeOffset;
+    recordDuration = timeOffset >= recordDuration ? 0 : recordDuration - timeOffset;
 ```
 
 We can then wait for the appropriate time to start the recording.
@@ -1748,19 +1890,23 @@ We can then wait for the appropriate time to start the recording.
 
     uint32_t time;
 
-    do {
+    uint32_t milliseconds;
 
-        AudioMoth_getTime(&time, NULL);
+    while (millisecondsUntilRecordingShouldStart > 0 && !microphoneChanged && !switchPositionChanged) {
 
-    } while (time < timeOfNextRecording + timeOffset && !microphoneChanged && !switchPositionChanged);
+        AudioMoth_delay(1);
+
+        AudioMoth_getTime(&time, &milliseconds);
+
+        millisecondsUntilRecordingShouldStart = (int64_t)timeOfNextRecording * MILLISECONDS_IN_SECOND + (int64_t)timeOffset * MILLISECONDS_IN_SECOND - (int64_t)time * MILLISECONDS_IN_SECOND - (int64_t)milliseconds - (int64_t)sampleRateTimeOffset;
+
+    }
 ```
 
 We can now calculate the length of the recording; cutting it short if it exceeds the maximum file length.
 
 ```C
     /* Calculate recording parameters */
-
-    uint32_t numberOfSamplesInHeader = sizeof(wavHeader) / NUMBER_OF_BYTES_IN_SAMPLE;
 
     uint32_t maximumNumberOfSeconds = (MAXIMUM_WAV_FILE_SIZE - sizeof(wavHeader)) / NUMBER_OF_BYTES_IN_SAMPLE / effectiveSampleRate;
 
@@ -1820,11 +1966,13 @@ The main writing loops decides if each buffer should be written to the SD card o
 
             /* Check if this buffer should actually be written to the SD card */
 
-            amplitudeThresholdHasBeenTriggered |= writeIndicator[readBuffer];
+            bool writeIndicated = writeIndicator[readBuffer] || amplitudeThresholdEnabled == false;
 
-            amplitudeThresholdBuffersWritten = writeIndicator[readBuffer] ? 0 : amplitudeThresholdBuffersWritten + 1;
+            amplitudeThresholdHasBeenTriggered |= writeIndicated;
 
-            bool shouldWriteThisSector = writeIndicator[readBuffer] || (amplitudeThresholdHasBeenTriggered && amplitudeThresholdBuffersWritten < numberOfAmplitudeThresholdBuffers);
+            amplitudeThresholdBuffersWritten = writeIndicated ? 0 : amplitudeThresholdBuffersWritten + 1;
+
+            bool shouldWriteThisSector = writeIndicated || (amplitudeThresholdHasBeenTriggered && amplitudeThresholdBuffersWritten < numberOfAmplitudeThresholdBuffers);
 
             /* Compress the buffer or write the buffer to SD card */
 
@@ -1950,15 +2098,11 @@ At this point all the data has been written to the microSD card but the file has
 ```C
     /* Determine recording state */
 
-    AM_recordingState_t recordingState = RECORDING_OKAY;
-
-    if (fileSizeLimited) recordingState = FILE_SIZE_LIMITED;
-
-    if (supplyVoltageLow) recordingState = SUPPLY_VOLTAGE_LOW;
-
-    if (switchPositionChanged) recordingState = SWITCH_CHANGED;
-
-    if (microphoneChanged) recordingState = MICROPHONE_CHANGED;
+    AM_recordingState_t recordingState = microphoneChanged ? MICROPHONE_CHANGED :
+                                         switchPositionChanged ? SWITCH_CHANGED :
+                                         supplyVoltageLow ? SUPPLY_VOLTAGE_LOW :
+                                         fileSizeLimited ? FILE_SIZE_LIMITED :
+                                         RECORDING_OKAY;
 
     /* Initialise the WAV header */
 
@@ -1966,7 +2110,7 @@ At this point all the data has been written to the microSD card but the file has
 
     setHeaderDetails(&wavHeader, effectiveSampleRate, samplesWritten - numberOfSamplesInHeader - totalNumberOfCompressedSamples);
 
-    setHeaderComment(&wavHeader, timeOfNextRecording + timeOffset, configSettings->timezoneHours, configSettings->timezoneMinutes, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, deploymentID, defaultDeploymentID, configSettings->gain, extendedBatteryState, temperature, externalMicrophone, recordingState, configSettings->amplitudeThreshold, requestedFilterType, configSettings->lowerFilterFreq, configSettings->higherFilterFreq);
+    setHeaderComment(&wavHeader, configSettings, timeOfNextRecording + timeOffset, (uint8_t*)AM_UNIQUE_ID_START_ADDRESS, deploymentID, defaultDeploymentID, extendedBatteryState, temperature, externalMicrophone, recordingState, requestedFilterType);
 
     /* Write the header */
 
@@ -1992,7 +2136,7 @@ If the file opening took too long, the file must now be renamed so that the file
 
     if (timeOffset > 0) {
 
-        generateFilename(newFilename, timeOfNextRecording + timeOffset);
+        generateFilename(newFilename, timeOfNextRecording + timeOffset, amplitudeThresholdEnabled);
 
         if (enableLED) AudioMoth_setRedLED(true);
 
