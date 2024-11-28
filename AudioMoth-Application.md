@@ -1770,7 +1770,7 @@ Finally, the time until the next recording is calculated and the device powered 
     SAVE_SWITCH_POSITION_AND_POWER_DOWN(timeToWait);
 
 }
-``
+```
 
 The application code must provide the timezone to the AudioMoth library so that the FAT time stamps are in the local time.
 
