@@ -2245,7 +2245,6 @@ static void generateFilename(char *fileName, uint32_t timestamp, bool amplitudeT
 }
 ```
 
-```
 The `makeRecording` function initiates the collection of samples from the microphone and write the resulting WAV file to the microSD card. It starts by initialising the necessary buffers and flags.
 
 ```C
